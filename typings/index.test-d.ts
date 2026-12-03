@@ -236,6 +236,10 @@ import {
   PartialPollAnswer,
   PollAnswer,
   PollAnswerVoterManager,
+  RemoteAudioTrack,
+  VoiceConnection,
+  VoiceConnectionStats,
+  VoiceReceiver,
 } from './index.js';
 import {
   expectAssignable,
@@ -3062,5 +3066,29 @@ await guildScheduledEventManager.edit(snowflake, { recurrenceRule: null });
     byWeekday: [GuildScheduledEventRecurrenceRuleWeekday.Monday],
     // Invalid property
     byMonth: [GuildScheduledEventRecurrenceRuleMonth.May],
+  });
+}
+
+declare const voiceConnection: VoiceConnection;
+{
+  expectType<VoiceReceiver>(voiceConnection.receiver);
+  expectType<NodeJS.ReadableStream>(voiceConnection.receiver.subscribe('1'));
+  expectType<boolean>(voiceConnection.paused);
+  expectType<boolean>(voiceConnection.pause());
+  expectType<boolean>(voiceConnection.resume());
+  expectType<VoiceConnectionStats>(voiceConnection.stats());
+  voiceConnection.play('song.opus', { inputType: 'ogg/opus', bitrate: 96 });
+  voiceConnection.on('track', (track, userId, producerId) => {
+    expectType<RemoteAudioTrack>(track);
+    expectType<string>(userId);
+    expectType<string>(producerId);
+    track.on('packet', (opus, info) => {
+      expectType<Buffer>(opus);
+      expectType<number>(info.ssrc);
+    });
+  });
+  voiceConnection.on('speaking', (userId, speaking) => {
+    expectType<string>(userId);
+    expectType<boolean>(speaking);
   });
 }

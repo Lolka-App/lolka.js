@@ -2,48 +2,28 @@
 
 // WebRTC-голос для lolka.js.
 //
-// lolka voice работает через WebRTC (как клиенты lolka), а не через Discord UDP.
-// Использует официальный WebRTC-клиент поверх @roamhq/wrtc для Node
-// и говорит с голосовым сервером по простому JSON-RPC поверх WebSocket.
+// lolka voice работает через WebRTC (как клиенты lolka), а не через Discord UDP. Транспорт —
+// node-datachannel (libdatachannel) без libwebrtc: ffmpeg -> Ogg/Opus -> RTP -> SRTP. Сигналинг —
+// простой JSON-RPC поверх WebSocket (VoiceSignaling), SDP для mediasoup собираем сами (media/sdp.js).
 //
 // Публичный API в духе @discordjs/voice:
 //   const conn = joinVoiceChannel({ channelId, guildId, adapterCreator });
 //   await conn.awaitReady();
-//   conn.play('song.mp3');                 // путь к файлу или Readable-поток
-//   conn.on('track', (track, userId) => {}); // приём чужого звука (wrtc MediaStreamTrack)
+//   conn.play('song.mp3');                       // путь к файлу или Readable-поток
+//   conn.pause(); conn.resume();                 // на паузе в эфир не уходит ни одного пакета
+//   conn.on('track', (track, userId) => {});     // приём чужого звука (RemoteAudioTrack), включает приём
+//   conn.receiver.subscribe(userId);             // Readable с Opus-пакетами участника, включает приём
 //   conn.destroy();
 
 const EventEmitter = require('node:events');
+const { ensureVoiceDeps } = require('./media/deps');
+const { VoiceSignaling } = require('./VoiceSignaling');
+const { opusFromCaps, produceRtpParameters } = require('./media/caps');
+const { NativeSendTransport } = require('./media/NativeTransport');
+const { OpusPlayback, createCounters } = require('./media/OpusPlayback');
+const { Receiver, RecvSession } = require('./media/Receiver');
+const { RtpStream, randomU32 } = require('./media/rtp');
 
-// Зависимости голоса подгружаются лениво: `require('lolka.js')` не тянет WebRTC,
-// пока голос реально не используется.
-let wrtc;
-let rtcClient;
-let WebSocketImpl;
-let FFmpeg;
-let depsReady = false;
-
-function ensureVoiceDeps() {
-  if (depsReady) return;
-  wrtc = require('@roamhq/wrtc');
-  rtcClient = require('mediasoup-client');
-  WebSocketImpl = require('ws');
-  FFmpeg = require('prism-media').FFmpeg;
-  // WebRTC-клиент браузерный, ему нужны WebRTC-глобалы.
-  for (const key of [
-    'RTCPeerConnection', 'RTCSessionDescription', 'RTCIceCandidate', 'MediaStream',
-    'MediaStreamTrack', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver',
-    'RTCDtlsTransport', 'RTCIceTransport', 'RTCDataChannel', 'RTCSctpTransport',
-  ]) {
-    if (wrtc[key] && !global[key]) global[key] = wrtc[key];
-  }
-  depsReady = true;
-}
-
-const SAMPLE_RATE = 48000;
-const CHANNELS = 2;
-const FRAME_SAMPLES = 480; // 10 мс
-const FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2;
 const DEFAULT_KICK_GRACE_MS = 5000;
 
 // Живые соединения: owner (голосовой менеджер клиента) -> guildId -> соединение. Повторный
@@ -55,99 +35,12 @@ function ownerOf(adapterCreator) {
   return adapterCreator?.voiceManager ?? defaultOwner;
 }
 
-// JSON-RPC поверх WebSocket к голосовому серверу.
-//   request:      { id, method, data }
-//   response:     { id, response: true, data } | { id, response: true, error }
-//   notification: { notification: true, method, data }
-class VoiceSignaling {
-  constructor(url, onNotification, onClose) {
-    this.url = url;
-    this.onNotification = onNotification;
-    this.onClose = onClose;
-    this.closing = false;
-    this.ws = null;
-    this.pending = new Map();
-    this.nextId = 1;
-  }
-
-  connect() {
-    return new Promise((resolve, reject) => {
-      this.ws = new WebSocketImpl(this.url);
-      this.ws.on('open', resolve);
-      this.ws.on('error', reject);
-      this.ws.on('close', () => {
-        for (const [id, p] of this.pending) {
-          this.pending.delete(id);
-          p.reject(new Error('voice signaling closed'));
-        }
-        if (!this.closing) this.onClose?.();
-      });
-      this.ws.on('message', buffer => {
-        let obj;
-        try {
-          obj = JSON.parse(buffer.toString());
-        } catch {
-          return;
-        }
-        if (obj.response) {
-          const p = this.pending.get(obj.id);
-          if (p) {
-            this.pending.delete(obj.id);
-            if (obj.error) p.reject(new Error(String(obj.error)));
-            else p.resolve(obj.data ?? {});
-          }
-        } else if (obj.notification) {
-          Promise.resolve(this.onNotification(obj.method, obj.data ?? {})).catch(() => {});
-        }
-      });
-    });
-  }
-
-  request(method, data = {}, timeout = 15000) {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`voice signaling timeout: ${method}`));
-        }
-      }, timeout);
-      this.pending.set(id, {
-        resolve: value => {
-          clearTimeout(timer);
-          resolve(value);
-        },
-        reject: error => {
-          clearTimeout(timer);
-          reject(error);
-        },
-      });
-      try {
-        this.ws.send(JSON.stringify({ id, method, data }));
-      } catch (error) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(error);
-      }
-    });
-  }
-
-  close() {
-    this.closing = true;
-    try {
-      this.ws?.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
 /**
  * Активное голосовое соединение в канале.
  * @extends {EventEmitter}
  */
 class VoiceConnection extends EventEmitter {
-  constructor({ channelId, guildId, adapterCreator, selfMute = false, selfDeaf = false }) {
+  constructor({ channelId, guildId, adapterCreator, selfMute = false, selfDeaf = false, receive = false }) {
     super();
     if (!channelId || !guildId || typeof adapterCreator !== 'function') {
       throw new TypeError('joinVoiceChannel requires { channelId, guildId, adapterCreator }');
@@ -164,17 +57,25 @@ class VoiceConnection extends EventEmitter {
     this.endpoint = null;
 
     this._signaling = null;
-    this._device = null;
+    this._opus = null; // Opus и расширения из router caps текущей сессии
     this._sendTransport = null;
-    this._recvTransport = null;
-    this._audioSource = null;
-    this._audioTrack = null;
-    this._producer = null;
-    this._consumers = new Map();
+    this._sink = null; // получатель пакетов плеера: send-транспорт + RTP-поток текущей сессии
+    this._recv = null; // RecvSession: появляется только когда приём запрошен
+    this._recvPromise = null;
+    this._wantReceive = Boolean(receive);
+    this._canPlay = false;
+    this._counters = createCounters();
+    this._playback = null; // переживает переезд: к нему подключается sink новой сессии
 
-    this._playToken = null;
-    this._playTimer = null;
-    this._playFF = null;
+    /**
+     * Приёмник чужого звука: `subscribe(userId)` и треки участников. Пока приём не запрошен
+     * (`receive: true`, слушатель 'track' или `subscribe`), recv-транспорта и consume нет.
+     * @type {Receiver}
+     */
+    this.receiver = new Receiver(this);
+    this.on('newListener', event => {
+      if (event === 'track') this._enableReceive();
+    });
 
     this._kickTimer = null;
     this._started = false;
@@ -327,7 +228,6 @@ class VoiceConnection extends EventEmitter {
       this.destroy();
     }
   }
-
   async _start(migration) {
     const check = () => {
       if (migration !== this._migration || this._destroyed) throw new Error('voice session superseded');
@@ -350,94 +250,102 @@ class VoiceConnection extends EventEmitter {
 
     const routerRtpCapabilities = await signaling.request('getRouterRtpCapabilities', {});
     check();
-    const device = new rtcClient.Device({ handlerName: 'Chrome111' });
-    await device.load({ routerRtpCapabilities });
-    check();
-    this._device = device;
+    const opus = opusFromCaps(routerRtpCapabilities);
+    this._opus = opus;
 
-    await this._createSendTransport(check);
-    await this._createRecvTransport(check);
-    check();
+    const ssrc = randomU32();
+    const cname = `lolka-${randomU32().toString(36)}`;
+    const transport = await this._createSendTransport(check, { opus, ssrc, cname });
 
-    // Постоянный исходящий трек; play() подаёт в него PCM. Создаётся один раз и переживает
-    // смену голосового сервера (stopTracks: false — закрытие продюсера трек не останавливает).
-    if (!this._audioSource) {
-      this._audioSource = new wrtc.nonstandard.RTCAudioSource();
-      this._audioTrack = this._audioSource.createTrack();
-    }
-    this._producer = await this._sendTransport.produce({ track: this._audioTrack, stopTracks: false });
+    // Проигрывать можно, как только есть send-сессия; плеер переживает смену голосового сервера.
+    this._canPlay = true;
+    await signaling.request('produce', {
+      transportId: transport.params.id,
+      kind: 'audio',
+      rtpParameters: produceRtpParameters({ opus, ssrc, cname }),
+      appData: { source: 'mic' },
+    });
+    check();
+    const rtp = new RtpStream({ pt: opus.pt, mid: '0', midId: opus.midId, levelId: opus.levelId, ssrc });
+    this._sink = {
+      get ready() {
+        return transport.ready;
+      },
+      send: (payload, samples, silent, marker) => transport.send(rtp.packet(payload, samples, { silent, marker })),
+    };
+    this._playback?.setSink(this._sink);
 
-    check();
-    const { producers } = await signaling.request('getProducers', {});
-    check();
-    for (const p of producers) await this._consume(p.producerId, p.userId, p.kind);
+    if (this._wantReceive) await (this._recvPromise ?? this._startReceive(check));
   }
 
-  async _createSendTransport(check) {
-    const params = await this._signaling.request('createWebRtcTransport', { direction: 'send' });
-    check();
-    this._sendTransport = this._device.createSendTransport(params);
+  async _createSendTransport(check, { opus, ssrc, cname }) {
     const signaling = this._signaling;
-    const transport = this._sendTransport;
-    transport.on('connect', ({ dtlsParameters }, callback, errback) =>
-      signaling
-        .request('connectTransport', { transportId: transport.id, dtlsParameters })
-        .then(() => callback())
-        .catch(errback),
-    );
-    transport.on('produce', ({ kind, rtpParameters, appData }, callback, errback) =>
-      signaling
-        .request('produce', { transportId: transport.id, kind, rtpParameters, appData })
-        .then(({ id }) => callback({ id }))
-        .catch(errback),
-    );
+    const params = await signaling.request('createWebRtcTransport', { direction: 'send', bwe: false });
+    check();
+    const transport = new NativeSendTransport({ name: `lolka-send-${this.guildId}`, params, opus, ssrc, cname });
+    this._sendTransport = transport;
+    await transport.connect((method, data) => signaling.request(method, data));
+    check();
+    return transport;
   }
 
-  async _createRecvTransport(check) {
-    const params = await this._signaling.request('createWebRtcTransport', { direction: 'recv' });
-    check();
-    this._recvTransport = this._device.createRecvTransport(params);
-    const signaling = this._signaling;
-    const transport = this._recvTransport;
-    transport.on('connect', ({ dtlsParameters }, callback, errback) =>
-      signaling
-        .request('connectTransport', { transportId: transport.id, dtlsParameters })
-        .then(() => callback())
-        .catch(errback),
-    );
+  /**
+   * Включить приём (идемпотентно): recv-транспорт, getProducers и consume всех аудио-продюсеров,
+   * дальше consume на каждый newProducer. Раз включённый, приём живёт до конца сессии:
+   * закрыть консьюмер на сервере нельзя.
+   */
+  _enableReceive() {
+    if (this._destroyed) return;
+    this._wantReceive = true;
+    if (!this._opus || !this._signaling || this._recv) return;
+    const migration = this._migration;
+    this._startReceive(() => {
+      if (migration !== this._migration || this._destroyed) throw new Error('voice session superseded');
+    }).catch(error => {
+      if (migration === this._migration && !this._destroyed && this.listenerCount('error') > 0) this.emit('error', error);
+    });
   }
 
-  async _consume(producerId, userId, kind) {
-    const recv = this._recvTransport;
+  _startReceive(check) {
     const signaling = this._signaling;
-    if (kind !== 'audio' || !recv || !signaling || this._consumers.has(producerId)) return;
+    const session = new RecvSession({
+      request: (method, data) => signaling.request(method, data),
+      opus: this._opus,
+      name: `lolka-${this.guildId}`,
+      receiver: this.receiver,
+      onTrack: track => this.emit('track', track, track.userId, track.producerId),
+    });
+    this._recv = session;
+    this._recvPromise = (async () => {
+      await session.start();
+      check();
+      const { producers } = await signaling.request('getProducers', {});
+      check();
+      for (const p of producers) await this._consume(session, p.producerId, p.userId, p.kind);
+    })();
+    return this._recvPromise;
+  }
+
+  async _consume(session, producerId, userId, kind) {
+    if (kind !== 'audio' || this._recv !== session) return;
     try {
-      const params = await signaling.request('consume', {
-        transportId: recv.id,
-        producerId,
-        rtpCapabilities: this._device.rtpCapabilities,
-      });
-      if (this._recvTransport !== recv) return;
-      const consumer = await recv.consume(params);
-      if (this._recvTransport !== recv) return;
-      await signaling.request('resumeConsumer', { consumerId: consumer.id });
-      if (this._recvTransport !== recv) return;
-      this._consumers.set(producerId, consumer);
-      this.emit('track', consumer.track, userId, producerId);
+      await session.consume(producerId, userId);
     } catch (error) {
-      if (this._recvTransport === recv && this.listenerCount('error') > 0) this.emit('error', error);
+      if (this._recv === session && !session.closed && this.listenerCount('error') > 0) this.emit('error', error);
     }
   }
 
   async _onNotification(method, data) {
     if (method === 'newProducer') {
-      await this._consume(data.producerId, data.userId, data.kind);
+      if (this._recv) await this._consume(this._recv, data.producerId, data.userId, data.kind);
     } else if (method === 'producerClosed') {
-      if (data.producerId) this._consumers.delete(data.producerId);
+      if (data.producerId) this._recv?.producerClosed(data.producerId);
     } else if (method === 'consumerClosed') {
-      for (const [producerId, consumer] of this._consumers) {
-        if (consumer.id === data.consumerId) this._consumers.delete(producerId);
-      }
+      this._recv?.consumerClosed(data.consumerId);
+    } else if (method === 'peerTalking') {
+      this.emit('speaking', String(data.userId), true);
+    } else if (method === 'peerStoppedTalking') {
+      this.emit('speaking', String(data.userId), false);
     } else if (method === 'kicked') {
       this._scheduleKickDestroy();
     }
@@ -459,88 +367,81 @@ class VoiceConnection extends EventEmitter {
   }
 
   /**
-   * Проиграть аудио в канал.
-   * @param {string|import('node:stream').Readable} input Путь к файлу или Readable-поток (любой формат — через ffmpeg).
+   * Проиграть аудио в канал. Opus уходит в SFU без декодирования и повторного кодирования
+   * (для `'arbitrary'` ffmpeg один раз кодирует вход в Opus).
+   * @param {string|import('node:stream').Readable} input Путь к файлу или Readable-поток.
+   * @param {Object} [options]
+   * @param {'arbitrary'|'ogg/opus'|'webm/opus'|'opus'} [options.inputType='arbitrary'] Формат входа:
+   * любой через ffmpeg, Ogg/Opus или WebM/Opus без ffmpeg, объектный поток готовых Opus-пакетов.
+   * @param {number} [options.bitrate=128] Битрейт кодирования в кбит/с (только для `'arbitrary'`).
    */
-  play(input) {
-    if (!this._audioSource) throw new Error('voice connection is not ready');
+  play(input, { inputType, bitrate } = {}) {
+    if (!this._canPlay || this._destroyed) throw new Error('voice connection is not ready');
     this.stop();
-
-    const args =
-      typeof input === 'string'
-        ? ['-i', input]
-        : ['-i', 'pipe:0'];
-    const ff = new FFmpeg({
-      args: [...args, '-analyzeduration', '0', '-loglevel', '0', '-f', 's16le', '-ar', String(SAMPLE_RATE), '-ac', String(CHANNELS)],
-    });
-    if (typeof input !== 'string' && input && typeof input.pipe === 'function') input.pipe(ff);
-
-    let ended = false;
-    ff.on('end', () => {
-      ended = true;
-    });
-    ff.on('error', error => {
-      ended = true;
+    const playback = new OpusPlayback(input, { inputType, bitrate, counters: this._counters });
+    playback.on('error', error => {
+      if (this._playback === playback) this._playback = null;
       this.emit('error', error);
     });
-
-    const token = {};
-    this._playToken = token;
-    this._playFF = ff;
-    const start = performance.now();
-    let frame = 0;
+    playback.on('idle', () => {
+      if (this._playback !== playback) return;
+      this._playback = null;
+      this.emit('idle');
+    });
+    this._playback = playback;
+    playback.setSink(this._sink);
     this.emit('playing');
-
-    const tick = () => {
-      if (this._playToken !== token) return;
-      let chunk = ff.read(FRAME_BYTES);
-      if (ended && !chunk) {
-        this._playToken = null;
-        this.emit('idle');
-        return;
-      }
-      // wrtc требует Int16Array в отдельном ArrayBuffer ровно нужного размера.
-      const ab = new ArrayBuffer(FRAME_BYTES);
-      if (chunk) {
-        if (chunk.length < FRAME_BYTES) {
-          const padded = Buffer.alloc(FRAME_BYTES);
-          chunk.copy(padded);
-          chunk = padded;
-        }
-        new Uint8Array(ab).set(chunk.subarray(0, FRAME_BYTES));
-      }
-      // Если данных нет (джиттер) — кадр остаётся тишиной, расписание не сбиваем.
-      this._audioSource.onData({
-        samples: new Int16Array(ab),
-        sampleRate: SAMPLE_RATE,
-        bitsPerSample: 16,
-        channelCount: CHANNELS,
-        numberOfFrames: FRAME_SAMPLES,
-      });
-      frame += 1;
-      const target = start + frame * 10;
-      this._playTimer = setTimeout(tick, Math.max(0, target - performance.now()));
-    };
-
-    // preroll ~400 мс: даём ffmpeg наполнить буфер, чтобы не было стартовых пропусков.
-    this._playTimer = setTimeout(tick, 400);
   }
 
   /** Остановить текущее воспроизведение. */
   stop() {
-    this._playToken = null;
-    if (this._playTimer) {
-      clearTimeout(this._playTimer);
-      this._playTimer = null;
-    }
-    if (this._playFF) {
-      try {
-        this._playFF.destroy();
-      } catch {
-        // ignore
-      }
-      this._playFF = null;
-    }
+    this._playback?.stop();
+    this._playback = null;
+  }
+
+  /**
+   * Поставить воспроизведение на паузу: в эфир не уходит ни одного пакета.
+   * @returns {boolean} Изменилось ли состояние
+   */
+  pause() {
+    return this._playback?.pause() ?? false;
+  }
+
+  /**
+   * Продолжить воспроизведение с того же места.
+   * @returns {boolean} Изменилось ли состояние
+   */
+  resume() {
+    return this._playback?.resume() ?? false;
+  }
+
+  /** Алиас {@link VoiceConnection#resume}. */
+  unpause() {
+    return this.resume();
+  }
+
+  /** Воспроизведение на паузе. */
+  get paused() {
+    return this._playback?.paused ?? false;
+  }
+
+  /**
+   * Счётчики отправки и состояние: packetsSent, bytesSent, underruns, lateTicks, bursts, resyncs,
+   * silentSkipped, drops, а также playing, paused, queuedFrames, transportState, receiving, consumers.
+   * @returns {Object}
+   */
+  stats() {
+    const playback = this._playback;
+    return {
+      state: this.state,
+      playing: Boolean(playback && !playback.finished),
+      paused: this.paused,
+      queuedFrames: playback?.queued ?? 0,
+      transportState: this._sendTransport?.state ?? null,
+      receiving: Boolean(this._recv),
+      consumers: this._recv?.consumerCount ?? 0,
+      ...this._counters,
+    };
   }
 
   /** Выйти из канала и освободить ресурсы. */
@@ -570,31 +471,23 @@ class VoiceConnection extends EventEmitter {
     this._kickTimer = null;
     this.stop();
     this._closeSession();
-    try {
-      this._audioTrack?.stop();
-    } catch {
-      // ignore
-    }
-    this._audioTrack = null;
-    this._audioSource = null;
+    this._canPlay = false;
+    this.receiver._destroy();
     if (!this._readyAnnounced) this._readyReject(new Error('voice connection destroyed'));
     const byGuild = connections.get(this._owner);
     if (byGuild?.get(this.guildId) === this) byGuild.delete(this.guildId);
   }
 
-  /** Закрыть сессию с текущим голосовым сервером, не трогая исходящий трек. */
+  /** Закрыть сессию с текущим голосовым сервером, не трогая плеер: его sink заменит новая сессия. */
   _closeSession() {
-    this._consumers.clear();
-    for (const transport of [this._sendTransport, this._recvTransport]) {
-      try {
-        transport?.close();
-      } catch {
-        // ignore
-      }
-    }
+    this._playback?.setSink(null);
+    this._sink = null;
+    this._recv?.close();
+    this._recv = null;
+    this._recvPromise = null;
+    this._sendTransport?.close();
     this._sendTransport = null;
-    this._recvTransport = null;
-    this._producer = null;
+    this._opus = null;
     this._signaling?.close();
     this._signaling = null;
   }
@@ -608,6 +501,8 @@ class VoiceConnection extends EventEmitter {
  * @param {Function} options.adapterCreator `guild.voiceAdapterCreator`
  * @param {boolean} [options.selfMute=false]
  * @param {boolean} [options.selfDeaf=false]
+ * @param {boolean} [options.receive=false] Сразу включить приём чужого звука (иначе он включается
+ * слушателем 'track' или `receiver.subscribe()`)
  * @returns {VoiceConnection}
  */
 function joinVoiceChannel(options) {
@@ -616,6 +511,7 @@ function joinVoiceChannel(options) {
   const existing = byGuild?.get(options.guildId);
   if (existing && !existing._destroyed) {
     existing.rejoin({ channelId: options.channelId, selfMute: options.selfMute, selfDeaf: options.selfDeaf });
+    if (options.receive) existing._enableReceive();
     return existing;
   }
   const connection = new VoiceConnection(options);

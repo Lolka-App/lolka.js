@@ -229,7 +229,7 @@ import {
 } from 'discord-api-types/v10';
 import { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { Stream } from 'node:stream';
+import { Readable, Stream } from 'node:stream';
 import { MessagePort, Worker } from 'node:worker_threads';
 import {
   RawActivityData,
@@ -8134,6 +8134,8 @@ export interface VoiceConnectionOptions {
   adapterCreator: InternalDiscordGatewayAdapterCreator;
   selfMute?: boolean;
   selfDeaf?: boolean;
+  /** Сразу включить приём чужого звука (иначе его включают слушатель `'track'` или `receiver.subscribe()`). */
+  receive?: boolean;
 }
 
 export interface VoiceConnectionRejoinOptions {
@@ -8144,6 +8146,58 @@ export interface VoiceConnectionRejoinOptions {
 
 export type VoiceConnectionState = 'connecting' | 'ready' | 'error' | 'destroyed';
 
+export type VoiceInputType = 'arbitrary' | 'ogg/opus' | 'webm/opus' | 'opus';
+
+export interface VoicePlayOptions {
+  /** `'arbitrary'` (по умолчанию) – любой формат через ffmpeg; `'ogg/opus'` и `'webm/opus'` – без ffmpeg; `'opus'` – объектный поток готовых Opus-пакетов. */
+  inputType?: VoiceInputType;
+  /** Битрейт кодирования в кбит/с, только для `'arbitrary'` (по умолчанию 128). */
+  bitrate?: number;
+}
+
+export interface VoiceConnectionStats {
+  state: VoiceConnectionState;
+  playing: boolean;
+  paused: boolean;
+  queuedFrames: number;
+  transportState: string | null;
+  receiving: boolean;
+  consumers: number;
+  packetsSent: number;
+  bytesSent: number;
+  underruns: number;
+  lateTicks: number;
+  bursts: number;
+  resyncs: number;
+  silentSkipped: number;
+  drops: number;
+}
+
+export interface RemoteAudioPacketInfo {
+  sequence: number;
+  timestamp: number;
+  ssrc: number;
+}
+
+export class RemoteAudioTrack extends EventEmitter {
+  private constructor();
+  public readonly userId: string;
+  public readonly producerId: string;
+  public readonly readyState: 'live' | 'ended';
+  public createReadStream(): Readable;
+  public stop(): void;
+  public on(event: 'packet', listener: (opus: Buffer, info: RemoteAudioPacketInfo) => void): this;
+  public on(event: 'ended', listener: () => void): this;
+  public once(event: 'packet', listener: (opus: Buffer, info: RemoteAudioPacketInfo) => void): this;
+  public once(event: 'ended', listener: () => void): this;
+}
+
+export class VoiceReceiver {
+  private constructor();
+  public readonly tracks: ReadonlyMap<string, RemoteAudioTrack>;
+  public subscribe(userId: string): Readable;
+}
+
 export class VoiceConnection extends EventEmitter {
   public static kickGraceMs: number;
   private constructor(options: VoiceConnectionOptions);
@@ -8153,17 +8207,25 @@ export class VoiceConnection extends EventEmitter {
   public sessionId: string | null;
   public token: string | null;
   public endpoint: string | null;
+  public readonly receiver: VoiceReceiver;
+  public readonly paused: boolean;
   public awaitReady(timeout?: number): Promise<void>;
   public rejoin(options?: VoiceConnectionRejoinOptions): boolean;
-  public play(input: string | NodeJS.ReadableStream): void;
+  public play(input: string | NodeJS.ReadableStream, options?: VoicePlayOptions): void;
   public stop(): void;
+  public pause(): boolean;
+  public resume(): boolean;
+  public unpause(): boolean;
+  public stats(): VoiceConnectionStats;
   public destroy(): void;
   public on(event: 'ready' | 'playing' | 'idle' | 'destroyed', listener: () => void): this;
   public on(event: 'error', listener: (error: Error) => void): this;
-  public on(event: 'track', listener: (track: unknown, userId: string, producerId: string) => void): this;
+  public on(event: 'track', listener: (track: RemoteAudioTrack, userId: string, producerId: string) => void): this;
+  public on(event: 'speaking', listener: (userId: string, speaking: boolean) => void): this;
   public once(event: 'ready' | 'playing' | 'idle' | 'destroyed', listener: () => void): this;
   public once(event: 'error', listener: (error: Error) => void): this;
-  public once(event: 'track', listener: (track: unknown, userId: string, producerId: string) => void): this;
+  public once(event: 'track', listener: (track: RemoteAudioTrack, userId: string, producerId: string) => void): this;
+  public once(event: 'speaking', listener: (userId: string, speaking: boolean) => void): this;
 }
 
 export function joinVoiceChannel(options: VoiceConnectionOptions): VoiceConnection;

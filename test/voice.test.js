@@ -1,134 +1,152 @@
 'use strict';
 
-// Голосовое соединение против поддельных wrtc/mediasoup-client/prism-media и настоящего ws-«SFU» на localhost.
+// Голосовое соединение против поддельного node-datachannel и настоящего ws-«SFU» на localhost.
+// Ответы SFU (router caps, транспорты, consume) взяты из записанных фикстур Node-SFU.
 
 const assert = require('node:assert/strict');
-const EventEmitter = require('node:events');
+const fs = require('node:fs');
 const Module = require('node:module');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 const WebSocket = require('ws');
+const { buildRtp, parseRtp } = require('../src/client/voice/media/rtp');
+const { opusStream } = require('./helpers');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const reg = { transports: [], sources: [], tracks: [] };
-let deviceCount = 0;
+const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'sfu-node.json'), 'utf8'));
+const reg = { pcs: [], cleanups: 0 };
 
-class FakeTransport extends EventEmitter {
-  constructor(direction, params) {
-    super();
-    this.id = params.id;
-    this.direction = direction;
+class FakeTrack {
+  constructor(mid) {
+    this._mid = mid;
+    this.open = false;
+    this.sent = [];
+    this.handlers = {};
+  }
+
+  mid() {
+    return this._mid;
+  }
+
+  onOpen(cb) {
+    this.handlers.open = cb;
+  }
+
+  onMessage(cb) {
+    this.handlers.message = cb;
+  }
+
+  setMediaHandler() {}
+
+  sendMessageBinary(buf) {
+    if (!this.open) throw new Error('Track is not open');
+    this.sent.push(Buffer.from(buf));
+    return true;
+  }
+}
+
+class FakePeerConnection {
+  constructor(name, config) {
+    this.name = name;
+    this.config = config;
     this.closed = false;
-    this.producers = [];
-    reg.transports.push(this);
+    this._state = 'new';
+    this.tracks = new Map();
+    this.remoteDescriptions = [];
+    this.handlers = {};
+    reg.pcs.push(this);
+  }
+
+  state() {
+    return this._state;
+  }
+
+  onStateChange(cb) {
+    this.handlers.state = cb;
+  }
+
+  onIceStateChange() {}
+
+  onLocalDescription(cb) {
+    this.handlers.local = cb;
+  }
+
+  onTrack(cb) {
+    this.handlers.track = cb;
+  }
+
+  addTrack(audio) {
+    this.sendTrack = new FakeTrack(audio.mid);
+    this.sendAudio = audio;
+    return this.sendTrack;
+  }
+
+  setLocalDescription(type) {
+    setTimeout(() => {
+      if (!this.closed) this.handlers.local?.(`v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\n`, type);
+    }, 1);
+  }
+
+  setRemoteDescription(sdp, type) {
+    this.remoteDescriptions.push({ sdp, type });
+    setTimeout(() => {
+      if (this.closed) return;
+      if (type === 'offer') {
+        for (const [, mid] of sdp.matchAll(/^a=mid:(\S+)/gm)) {
+          if (this.tracks.has(mid)) continue;
+          const track = new FakeTrack(mid);
+          this.tracks.set(mid, track);
+          this.handlers.track?.(track);
+        }
+      }
+      if (this._state !== 'connected') {
+        this._state = 'connected';
+        this.handlers.state?.('connected');
+        if (this.sendTrack) {
+          this.sendTrack.open = true;
+          this.sendTrack.handlers.open?.();
+        }
+      }
+    }, 1);
   }
 
   close() {
     if (this.closed) return;
     this.closed = true;
-    for (const producer of this.producers) producer.transportClosed();
-  }
-
-  async ensureConnected() {
-    if (this.connected) return;
-    this.connected = true;
-    await new Promise((resolve, reject) => this.emit('connect', { dtlsParameters: {} }, resolve, reject));
-  }
-
-  async produce({ track, stopTracks = true }) {
-    if (this.closed) throw new Error('closed');
-    if (track.readyState === 'ended') throw new Error('track ended');
-    try {
-      await this.ensureConnected();
-      const { id } = await new Promise((resolve, reject) =>
-        this.emit('produce', { kind: 'audio', rtpParameters: {}, appData: {} }, resolve, reject),
-      );
-      if (this.closed) throw new Error('closed');
-      const producer = {
-        id,
-        transportClosed() {
-          if (stopTracks) track.stop();
-        },
-      };
-      this.producers.push(producer);
-      return producer;
-    } catch (error) {
-      if (stopTracks) track.stop();
-      throw error;
-    }
-  }
-
-  async consume(params) {
-    if (this.closed) throw new Error('closed');
-    await this.ensureConnected();
-    return {
-      id: params.id,
-      track: {
-        kind: 'audio',
-        readyState: 'live',
-        stop() {
-          this.readyState = 'ended';
-        },
-      },
-    };
+    this._state = 'closed';
+    this.handlers.state?.('closed');
   }
 }
 
-class FakeDevice {
-  constructor() {
-    this.index = deviceCount++;
-    this.rtpCapabilities = {};
+class FakeAudio {
+  constructor(mid) {
+    this.mid = mid;
+    this.ssrcs = [];
+    this.lines = [];
   }
 
-  async load() {
+  addOpusCodec(pt, fmtp) {
+    this.opus = { pt, fmtp };
   }
 
-  createSendTransport(params) {
-    return new FakeTransport('send', params);
+  addSSRC(...args) {
+    this.ssrcs.push(args);
   }
 
-  createRecvTransport(params) {
-    return new FakeTransport('recv', params);
-  }
-}
-
-class FakeFF extends EventEmitter {
-  read(size) {
-    return Buffer.alloc(size, 1);
-  }
-
-  destroy() {
-    this.destroyed = true;
+  parseSdpLine(line) {
+    this.lines.push(line);
   }
 }
 
 const fakes = {
-  '@roamhq/wrtc': {
-    nonstandard: {
-      RTCAudioSource: class {
-        constructor() {
-          this.frames = 0;
-          reg.sources.push(this);
-        }
-
-        createTrack() {
-          const track = {
-            readyState: 'live',
-            stop() {
-              track.readyState = 'ended';
-            },
-          };
-          reg.tracks.push(track);
-          return track;
-        }
-
-        onData() {
-          this.frames++;
-        }
-      },
+  'node-datachannel': {
+    PeerConnection: FakePeerConnection,
+    Audio: FakeAudio,
+    RtcpReceivingSession: class {},
+    cleanup() {
+      reg.cleanups++;
     },
   },
-  'mediasoup-client': { Device: FakeDevice },
-  'prism-media': { FFmpeg: FakeFF },
 };
 
 const originalLoad = Module._load;
@@ -137,38 +155,56 @@ Module._load = function load(request, ...rest) {
 };
 
 const { VoiceConnection, joinVoiceChannel } = require('../src/client/voice/VoiceConnection');
+const { Pacer } = require('../src/client/voice/media/Pacer');
 
 VoiceConnection.kickGraceMs = 50;
 
 let transportCounter = 0;
-function makeServer(name, { delays = {}, fail = {} } = {}) {
+function makeServer(name, { delays = {}, fail = {}, producers = [] } = {}) {
   const wss = new WebSocket.WebSocketServer({ port: 0, host: '127.0.0.1' });
-  const server = { name, conns: [], producers: [], delays, fail };
+  const server = { name, conns: [], producers: [], delays, fail, existing: producers, requests: [] };
   wss.on('connection', ws => {
-    const conn = { ws, closed: false };
+    const conn = { ws, closed: false, consumers: 0 };
     server.conns.push(conn);
     ws.on('close', () => {
       conn.closed = true;
     });
     ws.on('message', raw => {
       const message = JSON.parse(raw.toString());
+      server.requests.push({ method: message.method, data: message.data, conn });
       setTimeout(() => {
         if (ws.readyState !== WebSocket.OPEN) return;
         let data = {};
         let error;
         if (server.fail[message.method]) error = `fail ${message.method}`;
-        else if (message.method === 'getRouterRtpCapabilities') data = { codecs: [] };
-        else if (message.method === 'createWebRtcTransport') data = { id: `${name}-T${++transportCounter}` };
-        else if (message.method === 'produce') {
+        else if (message.method === 'getRouterRtpCapabilities') data = fixture.routerRtpCapabilities;
+        else if (message.method === 'createWebRtcTransport') {
+          const base = message.data.direction === 'recv' ? fixture.recvTransport : fixture.sendTransport;
+          data = { ...base, id: `${name}-T${++transportCounter}` };
+        } else if (message.method === 'produce') {
           data = { id: `${name}-P${server.producers.length + 1}` };
           server.producers.push(data.id);
-        } else if (message.method === 'getProducers') data = { producers: [] };
-        else if (message.method === 'consume') data = { id: `C-${message.data.producerId}` };
+        } else if (message.method === 'getProducers') data = { producers: server.existing };
+        else if (message.method === 'consume') {
+          const n = conn.consumers++;
+          data = {
+            ...fixture.consumer,
+            id: `C-${message.data.producerId}`,
+            producerId: message.data.producerId,
+            rtpParameters: {
+              ...fixture.consumer.rtpParameters,
+              mid: String(n),
+              encodings: [{ ssrc: 5000 + n }],
+              rtcp: { cname: `peer${n}`, reducedSize: true },
+            },
+          };
+        }
         ws.send(JSON.stringify(error ? { id: message.id, response: true, error } : { id: message.id, response: true, data }));
       }, server.delays[message.method] ?? 0);
     });
   });
   server.notify = (conn, method, data = {}) => conn.ws.send(JSON.stringify({ notification: true, method, data }));
+  server.methods = () => server.requests.map(r => r.method);
   server.close = () =>
     new Promise(resolve => {
       for (const client of wss.clients) client.terminate();
@@ -183,7 +219,7 @@ function makeServer(name, { delays = {}, fail = {} } = {}) {
 }
 
 let guildCounter = 0;
-function makeConn({ guildId = `g${++guildCounter}`, join = false, owner, state = true } = {}) {
+function makeConn({ guildId = `g${++guildCounter}`, join = false, owner, state = true, receive } = {}) {
   const sent = [];
   let methods;
   const adapterCreator = m => {
@@ -197,29 +233,38 @@ function makeConn({ guildId = `g${++guildCounter}`, join = false, owner, state =
     };
   };
   if (owner) adapterCreator.voiceManager = owner;
-  const options = { channelId: '10', guildId, adapterCreator };
+  const options = { channelId: '10', guildId, adapterCreator, receive };
   const connection = join ? joinVoiceChannel(options) : new VoiceConnection(options);
   connection.events = [];
-  for (const event of ['ready', 'destroyed', 'track', 'playing']) connection.on(event, () => connection.events.push(event));
+  for (const event of ['ready', 'destroyed', 'playing', 'idle']) connection.on(event, () => connection.events.push(event));
   connection.on('error', () => {});
   if (state && methods) methods.onVoiceStateUpdate({ session_id: 's', channel_id: '10' });
   return { connection, sent, methods };
 }
 
-const liveTransports = () => reg.transports.filter(t => !t.closed);
+const livePcs = () => reg.pcs.filter(pc => !pc.closed);
+const sendPcs = () => reg.pcs.filter(pc => pc.sendTrack);
+const recvPcs = () => reg.pcs.filter(pc => !pc.sendTrack);
 
-async function withServers(names, fn) {
-  const servers = await Promise.all(names.map(name => makeServer(name)));
-  reg.transports.length = 0;
-  reg.sources.length = 0;
-  reg.tracks.length = 0;
-  deviceCount = 0;
+async function withServers(names, fn, options) {
+  const servers = await Promise.all(names.map(name => makeServer(name, options)));
+  reg.pcs.length = 0;
   try {
     await fn(...servers);
   } finally {
     await Promise.all(servers.map(server => server.close()));
   }
 }
+
+async function ready(server, options) {
+  const made = makeConn(options);
+  made.methods.onVoiceServerUpdate({ token: 't1', endpoint: server.url });
+  await made.connection.awaitReady(2000);
+  return made;
+}
+
+const rtpFromPeer = (ssrc, seq, byte = 7) =>
+  buildRtp({ pt: 100, seq, timestamp: seq * 960, ssrc, mid: '0', midId: 1, levelId: 6, payload: Buffer.from([0xf8, byte, byte]) });
 
 describe('VoiceConnection', () => {
   it('destroys and can be re-joined after a failed initial start', () =>
@@ -292,21 +337,35 @@ describe('VoiceConnection', () => {
       connection.destroy();
     }));
 
-  it('migrates to another server keeping the outgoing track and emitting ready once', () =>
+  it('migrates to another server keeping the playback going and emitting ready once', () =>
     withServers(['A', 'B'], async (A, B) => {
       const { connection, methods } = makeConn();
       methods.onVoiceServerUpdate({ token: 't1', endpoint: A.url });
       await connection.awaitReady(2000);
+      connection.play(opusStream(1000), { inputType: 'opus' });
+      await sleep(150);
+      const first = sendPcs()[0];
+      assert.ok(first.sendTrack.sent.length > 0);
+      const playback = connection._playback;
       methods.onVoiceServerUpdate({ token: 't2', endpoint: B.url });
-      await sleep(200);
+      await sleep(300);
       assert.equal(connection.state, 'ready');
       assert.equal(connection.events.filter(e => e === 'ready').length, 1);
-      assert.equal(reg.sources.length, 1);
-      assert.deepEqual(reg.tracks.map(t => t.readyState), ['live']);
+      assert.equal(connection._playback, playback);
       assert.equal(B.producers.length, 1);
-      assert.equal(liveTransports().length, 2);
+      assert.equal(first.closed, true);
+      assert.equal(livePcs().length, 1);
+      const second = sendPcs()[1];
+      assert.ok(second.sendTrack.sent.length > 0, 'packets flow into the new track');
+      // новая сессия — новый SSRC, seq у каждой сессии идёт подряд
+      const ssrcs = [first, second].map(pc => parseRtp(pc.sendTrack.sent[0]).ssrc);
+      assert.notEqual(ssrcs[0], ssrcs[1]);
+      for (const pc of [first, second]) {
+        const seqs = pc.sendTrack.sent.map(b => parseRtp(b).sequence);
+        assert.ok(seqs.every((s, i) => i === 0 || s === ((seqs[i - 1] + 1) & 0xffff)));
+      }
       connection.destroy();
-      assert.equal(liveTransports().length, 0);
+      assert.equal(livePcs().length, 0);
     }));
 
   it('leaves no orphans when a second update arrives during start or migration', () =>
@@ -320,11 +379,10 @@ describe('VoiceConnection', () => {
       methods.onVoiceServerUpdate({ token: 't3', endpoint: A.url });
       await sleep(400);
       assert.equal(connection.state, 'ready');
-      assert.equal(liveTransports().length, 2);
-      assert.ok(liveTransports().every(t => t === connection._sendTransport || t === connection._recvTransport));
+      assert.equal(livePcs().length, 1);
+      assert.equal(livePcs()[0].sendTrack, connection._sendTransport.track);
       assert.equal(A.conns.filter(c => !c.closed).length, 1);
       assert.ok(B.conns.every(c => c.closed));
-      assert.equal(reg.sources.length, 1);
       connection.destroy();
     }));
 
@@ -339,9 +397,9 @@ describe('VoiceConnection', () => {
       connection.destroy();
       await sleep(300);
       assert.equal(connection.state, 'destroyed');
-      assert.equal(liveTransports().length, 0);
-      assert.equal(connection._audioSource, null);
-      assert.deepEqual(reg.tracks.map(t => t.readyState), ['ended']);
+      assert.equal(livePcs().length, 0);
+      assert.equal(connection._playback, null);
+      assert.throws(() => connection.play(opusStream(1), { inputType: 'opus' }), /not ready/);
     }));
 
   it('ignores kicked from the old signaling after a migration', () =>
@@ -369,7 +427,7 @@ describe('VoiceConnection', () => {
       await sleep(200);
       assert.equal(connection.state, 'destroyed');
       assert.ok(sent.some(p => p.d?.channel_id === null));
-      assert.equal(liveTransports().length, 0);
+      assert.equal(livePcs().length, 0);
     }));
 
   it('re-establishes the session on the same endpoint after the bot is moved to another channel', () =>
@@ -385,7 +443,6 @@ describe('VoiceConnection', () => {
       assert.equal(connection.state, 'ready');
       assert.equal(connection.channelId, '20');
       assert.equal(A.conns.length, 2);
-      assert.equal(reg.sources.length, 1);
       connection.destroy();
     }));
 
@@ -405,13 +462,273 @@ describe('VoiceConnection', () => {
       const { connection, methods, sent } = makeConn();
       methods.onVoiceServerUpdate({ token: 't1', endpoint: A.url });
       await connection.awaitReady(2000);
-      connection.play('x.mp3');
-      await sleep(450);
+      connection.play(opusStream(1000), { inputType: 'opus' });
+      await sleep(150);
       methods.destroy();
       await sleep(100);
       assert.equal(connection.state, 'destroyed');
-      assert.equal(connection._playTimer, null);
+      assert.equal(connection._playback, null);
+      assert.equal(Pacer.shared.size, 0);
       assert.deepEqual(sent.filter(p => p === 'adapter.destroy' || p.d?.channel_id === null), []);
-      assert.equal(liveTransports().length, 0);
+      assert.equal(livePcs().length, 0);
+    }));
+});
+
+describe('VoiceConnection sending', () => {
+  it('declares stereo, DTX and the router extension ids in produce, and asks for bwe: false', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      const create = A.requests.find(r => r.method === 'createWebRtcTransport');
+      assert.deepEqual(create.data, { direction: 'send', bwe: false });
+      const produce = A.requests.find(r => r.method === 'produce').data;
+      assert.equal(produce.kind, 'audio');
+      assert.deepEqual(produce.appData, { source: 'mic' });
+      const rtp = produce.rtpParameters;
+      const opus = rtp.codecs[0];
+      assert.equal(opus.mimeType, 'audio/opus');
+      assert.equal(opus.payloadType, 100);
+      for (const key of ['sprop-stereo', 'stereo', 'usedtx', 'useinbandfec']) assert.strictEqual(opus.parameters[key], 1);
+      assert.deepEqual(rtp.headerExtensions.map(e => [e.uri, e.id]), [
+        ['urn:ietf:params:rtp-hdrext:sdes:mid', 1],
+        ['urn:ietf:params:rtp-hdrext:ssrc-audio-level', 6],
+      ]);
+      assert.equal(rtp.encodings.length, 1);
+      const pc = sendPcs()[0];
+      assert.deepEqual(pc.config, { iceServers: [], disableAutoNegotiation: true, forceMediaTransport: true });
+      assert.equal(pc.sendAudio.ssrcs[0][0], rtp.encodings[0].ssrc);
+      assert.equal(pc.remoteDescriptions[0].type, 'answer');
+      connection.destroy();
+    }));
+
+  it('connects the transport once, with role client and the local fingerprint', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      const connects = A.requests.filter(r => r.method === 'connectTransport');
+      assert.equal(connects.length, 1);
+      assert.deepEqual(connects[0].data.dtlsParameters, {
+        role: 'client',
+        fingerprints: [{ algorithm: 'sha-256', value: 'AA:BB:CC' }],
+      });
+      connection.destroy();
+    }));
+
+  it('sends RTP with mid and audio level, nothing while paused, resumes afterwards', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      connection.play(opusStream(2000, { silent: n => n % 10 === 9 }), { inputType: 'opus' });
+      await sleep(300);
+      const track = sendPcs()[0].sendTrack;
+      const first = parseRtp(track.sent[0]);
+      assert.equal(first.pt, 100);
+      assert.equal(first.extensions.get(1).toString(), '0');
+      assert.ok([30, 127].includes(first.extensions.get(6)[0]));
+      assert.equal(first.marker, true);
+      assert.equal(connection.paused, false);
+      assert.equal(connection.pause(), true);
+      assert.equal(connection.paused, true);
+      await sleep(50);
+      const atPause = track.sent.length;
+      await sleep(300);
+      assert.equal(track.sent.length, atPause, 'no packets while paused');
+      assert.equal(connection.stats().paused, true);
+      assert.equal(connection.unpause(), true);
+      await sleep(200);
+      assert.ok(track.sent.length > atPause);
+      const tsGap = parseRtp(track.sent[atPause]).timestamp - parseRtp(track.sent[atPause - 1]).timestamp;
+      assert.ok(tsGap > 960 * 10, `timestamp jumps over the pause, gap ${tsGap}`);
+      assert.equal(parseRtp(track.sent[atPause]).sequence, (parseRtp(track.sent[atPause - 1]).sequence + 1) & 0xffff);
+      connection.stop();
+      assert.equal(Pacer.shared.size, 0);
+      connection.destroy();
+    }));
+
+  it('emits playing and idle, and idle stops the pacer', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      connection.play(opusStream(5), { inputType: 'opus' });
+      await sleep(250);
+      assert.deepEqual(connection.events.filter(e => e === 'playing' || e === 'idle'), ['playing', 'idle']);
+      assert.equal(Pacer.shared.size, 0);
+      assert.equal(connection.stats().playing, false);
+      assert.equal(connection.stats().packetsSent, 5);
+      connection.destroy();
+    }));
+
+  it('exposes stats counters', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      const stats = connection.stats();
+      for (const key of ['packetsSent', 'bytesSent', 'underruns', 'lateTicks', 'bursts', 'resyncs', 'silentSkipped', 'drops']) {
+        assert.equal(stats[key], 0, key);
+      }
+      assert.equal(stats.receiving, false);
+      assert.equal(stats.consumers, 0);
+      assert.equal(stats.transportState, 'connected');
+      connection.destroy();
+    }));
+
+  it('closes the last PeerConnection and runs the native cleanup()', () =>
+    withServers(['A'], async A => {
+      const before = reg.cleanups;
+      const { connection } = await ready(A);
+      connection.destroy();
+      await sleep(450);
+      assert.equal(reg.cleanups, before + 1);
+    }));
+});
+
+describe('VoiceConnection receiving', () => {
+  it('has no recv transport, getProducers or consume until receiving is requested', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p-other', userId: '5', kind: 'audio' }];
+      const { connection } = await ready(A);
+      A.notify(A.conns[0], 'newProducer', { producerId: 'p-new', userId: '6', kind: 'audio' });
+      await sleep(80);
+      assert.deepEqual(A.methods().filter(m => ['getProducers', 'consume', 'resumeConsumer'].includes(m)), []);
+      assert.equal(A.requests.filter(r => r.method === 'createWebRtcTransport').length, 1);
+      assert.equal(connection.stats().receiving, false);
+      assert.equal(recvPcs().length, 0);
+      connection.destroy();
+    }));
+
+  it('receive: true consumes the existing producers during start', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }, { producerId: 'pv', userId: '5', kind: 'video' }];
+      const made = makeConn({ receive: true });
+      const tracks = [];
+      made.connection.on('track', (track, userId, producerId) => tracks.push([track.constructor.name, userId, producerId]));
+      made.methods.onVoiceServerUpdate({ token: 't1', endpoint: A.url });
+      await made.connection.awaitReady(2000);
+      assert.deepEqual(tracks, [['RemoteAudioTrack', '5', 'p1']]);
+      const consume = A.requests.find(r => r.method === 'consume').data;
+      assert.equal(consume.producerId, 'p1');
+      assert.equal(consume.rtpCapabilities.codecs[0].mimeType, 'audio/opus');
+      assert.equal(A.requests.find(r => r.method === 'createWebRtcTransport' && r.data.direction === 'recv').data.bwe, false);
+      assert.ok(A.methods().includes('resumeConsumer'));
+      assert.equal(made.connection.stats().receiving, true);
+      assert.equal(made.connection.stats().consumers, 1);
+      made.connection.destroy();
+      assert.equal(livePcs().length, 0);
+    }));
+
+  it("a 'track' listener added after ready enables receiving and hands over participants already in the channel", () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }];
+      const { connection } = await ready(A);
+      assert.equal(recvPcs().length, 0);
+      const tracks = [];
+      connection.on('track', (track, userId) => tracks.push([track.userId, userId]));
+      await sleep(150);
+      assert.deepEqual(tracks, [['5', '5']]);
+      assert.equal(A.methods().filter(m => m === 'getProducers').length, 1);
+      connection.on('track', () => {});
+      await sleep(50);
+      assert.equal(A.requests.filter(r => r.method === 'createWebRtcTransport' && r.data.direction === 'recv').length, 1, 'idempotent');
+      connection.destroy();
+    }));
+
+  it('two producers: renegotiates with a second m-section, connects once, delivers RTP by consumer SSRC', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A, { receive: true });
+      const tracks = [];
+      connection.on('track', track => tracks.push(track));
+      A.notify(A.conns[0], 'newProducer', { producerId: 'p1', userId: '5', kind: 'audio' });
+      await sleep(80);
+      A.notify(A.conns[0], 'newProducer', { producerId: 'p2', userId: '6', kind: 'audio' });
+      await sleep(80);
+      assert.equal(tracks.length, 2);
+      const pc = recvPcs()[0];
+      assert.deepEqual(pc.remoteDescriptions.map(d => d.type), ['offer', 'offer']);
+      assert.equal((pc.remoteDescriptions[0].sdp.match(/^m=audio /gm) ?? []).length, 1);
+      assert.equal((pc.remoteDescriptions[1].sdp.match(/^m=audio /gm) ?? []).length, 2);
+      assert.equal(A.requests.filter(r => r.method === 'connectTransport' && r.data.transportId === connection._recv._transport.params.id).length, 1);
+      assert.equal(A.requests.filter(r => r.method === 'resumeConsumer').length, 2);
+
+      const got = { 5: [], 6: [] };
+      tracks[0].on('packet', (opus, info) => got[tracks[0].userId].push([opus[1], info.sequence]));
+      tracks[1].on('packet', (opus, info) => got[tracks[1].userId].push([opus[1], info.sequence]));
+      const [t0, t1] = [pc.tracks.get('0'), pc.tracks.get('1')];
+      t0.handlers.message(rtpFromPeer(5000, 1, 11));
+      t1.handlers.message(rtpFromPeer(5001, 2, 22));
+      t1.handlers.message(rtpFromPeer(9999, 3, 33)); // чужой SSRC
+      assert.deepEqual(got, { 5: [[11, 1]], 6: [[22, 2]] });
+      connection.destroy();
+    }));
+
+  it('subscribe(userId) enables receiving, streams Opus packets and ends when the producer closes', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }];
+      const { connection } = await ready(A);
+      const stream = connection.receiver.subscribe(5);
+      const other = connection.receiver.subscribe('7');
+      await sleep(150);
+      assert.equal(connection.stats().receiving, true);
+      const pc = recvPcs()[0];
+      pc.tracks.get('0').handlers.message(rtpFromPeer(5000, 1, 11));
+      pc.tracks.get('0').handlers.message(rtpFromPeer(5000, 2, 12));
+      assert.equal(stream.readableObjectMode, true);
+      assert.deepEqual([stream.read()[1], stream.read()[1]], [11, 12]);
+      assert.equal(other.read(), null);
+      let ended = false;
+      stream.on('end', () => (ended = true));
+      stream.resume();
+      A.notify(A.conns[0], 'producerClosed', { producerId: 'p1' });
+      await sleep(50);
+      assert.equal(ended, true);
+      assert.equal(connection.stats().consumers, 0);
+      connection.destroy();
+    }));
+
+  it('track events end when the producer closes, and track.stop() stops delivery', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }, { producerId: 'p2', userId: '6', kind: 'audio' }];
+      const { connection } = await ready(A, { receive: true });
+      const [one, two] = [...connection.receiver.tracks.values()];
+      const stream = one.createReadStream();
+      const log = [];
+      one.on('ended', () => log.push('one ended'));
+      two.on('ended', () => log.push('two ended'));
+      A.notify(A.conns[0], 'producerClosed', { producerId: 'p1' });
+      await sleep(50);
+      assert.deepEqual(log, ['one ended']);
+      assert.equal(one.readyState, 'ended');
+      assert.equal(stream.readableEnded || stream.read() === null, true);
+      two.stop();
+      assert.deepEqual(log, ['one ended', 'two ended']);
+      connection.destroy();
+    }));
+
+  it('subscriptions survive a migration and attach to the new tracks', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }];
+      B.existing = [{ producerId: 'p1b', userId: '5', kind: 'audio' }];
+      const { connection, methods } = await ready(A);
+      const stream = connection.receiver.subscribe('5');
+      await sleep(150);
+      let tracks = 0;
+      connection.on('track', () => tracks++);
+      methods.onVoiceServerUpdate({ token: 't2', endpoint: B.url });
+      await sleep(400);
+      assert.equal(tracks, 1);
+      const pc = recvPcs().at(-1);
+      pc.tracks.get('0').handlers.message(rtpFromPeer(5000, 1, 44));
+      assert.equal(stream.read()[1], 44);
+      assert.equal(stream.readableEnded, false);
+      connection.destroy();
+      await sleep(20);
+      assert.equal(stream.readableEnded || stream.read() === null, true);
+    }));
+
+  it('destroy ends all subscriptions', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      const stream = connection.receiver.subscribe('5');
+      let ended = false;
+      stream.on('end', () => (ended = true));
+      stream.resume();
+      await sleep(100);
+      connection.destroy();
+      await sleep(20);
+      assert.equal(ended, true);
     }));
 });

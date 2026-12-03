@@ -38,8 +38,19 @@ client.login('token');
 ## Voice
 
 Voice works over WebRTC (lolka's voice stack, not Discord's UDP transport) and ships with the base
-install — there's nothing extra to add. The API is in the spirit of `@discordjs/voice`: get a
-connection with `joinVoiceChannel`, play audio, and (optionally) receive other participants' audio.
+install. The transport is [node-datachannel](https://github.com/murat-dogan/node-datachannel) (libdatachannel):
+it comes as a prebuilt binary for Linux (x64/arm64, glibc and musl), macOS (x64/arm64) and Windows
+(x64/arm64), so nothing has to be compiled. There is no libwebrtc in your bot process.
+
+Requirements:
+
+- Node.js 18.20 or newer.
+- **UDP access to the voice servers.** There is no ICE-TCP fallback: a bot in a network without outgoing
+  UDP cannot join a voice channel.
+- `ffmpeg` in the bot's environment to play anything other than Opus (see `inputType` below).
+
+The API is in the spirit of `@discordjs/voice`: get a connection with `joinVoiceChannel`, play audio, and
+(optionally) receive other participants' audio.
 
 ```js
 const { Client, GatewayIntentBits, joinVoiceChannel } = require('lolka.js');
@@ -60,14 +71,8 @@ client.on('messageCreate', async (message) => {
 		adapterCreator: channel.guild.voiceAdapterCreator,
 	});
 
-	// receive other participants' audio (optional)
-	connection.on('track', (track, userId) => {
-		// `track` is a MediaStreamTrack from @roamhq/wrtc
-		console.log(`receiving audio from ${userId}`);
-	});
-
 	await connection.awaitReady();
-	connection.play('song.mp3'); // a file path or any Readable stream (decoded via ffmpeg)
+	connection.play('song.mp3'); // a file path or any Readable stream (encoded to Opus by ffmpeg)
 
 	connection.on('idle', () => console.log('playback finished'));
 });
@@ -76,12 +81,61 @@ client.login('token');
 ```
 
 Leave the channel with `connection.destroy()`, and stop playback (without leaving) with
-`connection.stop()`. Playing files requires `ffmpeg` to be available in the bot's environment.
+`connection.stop()`. `connection.pause()` / `connection.resume()` (alias `unpause()`) pause and continue
+playback; while paused, while idle, and during silence inside a stream the bot sends no packets at all and
+its speaking indicator goes out. `connection.paused` tells whether playback is paused.
+
+### Playing audio
+
+`connection.play(input, { inputType, bitrate })`:
+
+| option | description |
+| --- | --- |
+| `inputType` | `'arbitrary'` (default): a path or a Readable in any format, encoded by ffmpeg to stereo Opus (20 ms frames, `bitrate` kbit/s, FEC) and streamed. `'ogg/opus'` / `'webm/opus'`: a path or a Readable with Ogg/Opus or WebM/Opus, sent **without ffmpeg and without re-encoding**. `'opus'`: an object-mode Readable of ready Opus packets |
+| `bitrate` | Encoder bitrate in kbit/s for `'arbitrary'`, default `128` |
+
+Opus packets are never decoded or re-encoded by the library. Packets that carry several 20 ms frames are split
+into single 20 ms packets; other durations (10 ms, 40 ms and 60 ms SILK) are sent as they are and paced by their
+real length – listeners play them fine, but the speaking indicator may not light up for those. Starting a new
+`play()` stops the previous one.
+
+The library keeps counters of what it sent: `connection.stats()` returns `packetsSent`, `bytesSent`, `underruns`,
+`lateTicks`, `bursts`, `resyncs`, `silentSkipped`, `drops`, plus `playing`, `paused`, `queuedFrames`,
+`transportState`, `receiving` and `consumers`. All connections of a process share one 20 ms pacer; if your
+code blocks the event loop for long, expect `lateTicks`/`bursts` to grow and audio to stutter on the listener side.
+
+### Receiving audio
+
+Receiving is off until you ask for it: the bot does not create a receive transport and does not consume anybody's
+audio. Any of these turns it on (it then stays on until the connection moves to another voice server or is destroyed):
+
+- `joinVoiceChannel({ ..., receive: true })`;
+- adding a `'track'` listener;
+- calling `connection.receiver.subscribe(userId)`.
+
+```js
+// Opus packets of one participant as an object-mode Readable (one Buffer = one Opus packet)
+const opus = connection.receiver.subscribe(userId);
+opus.on('data', (packet) => decoder.write(packet)); // decode with prism.opus.Decoder, @discordjs/opus or opusscript
+
+// or one event per participant track
+connection.on('track', (track, userId, producerId) => {
+	track.on('packet', (opus, { sequence, timestamp, ssrc }) => {});
+	track.on('ended', () => {});
+	// track.createReadStream() gives the same packets as a stream, track.stop() stops receiving this track
+});
+```
+
+The stream returned by `subscribe(userId)` ends when that participant's audio producer closes or the connection is
+destroyed; it survives moves to another voice server. Participants who are already in the channel when receiving
+is turned on are delivered right away. The library does not decode Opus; PCM is up to you.
+
+### Moves and reconnects
 
 Calling `joinVoiceChannel` again for a guild that already has a live connection reuses it and moves the
 bot via `connection.rejoin({ channelId, selfMute, selfDeaf })` (all fields optional), like `@discordjs/voice`.
 Moving the bot between channels, or the channel being moved to another voice server, is transparent to
-`play()`: the outgoing track is kept and playback continues. After such a move the `track` event fires
+`play()`: the player is kept and playback continues on the new session. After such a move the `'track'` event fires
 again for every participant (the old tracks end), and `ready` is still emitted only once. If the voice
 server kicks the bot, or the connection to the voice server is lost, and no move follows within a few
 seconds, the connection is destroyed (`state` stays `'ready'` during that grace period). A failed initial
@@ -97,6 +151,29 @@ reused per client and guild, so several clients in one process do not interfere.
 | `adapterCreator` | `Function` | `guild.voiceAdapterCreator` |
 | `selfMute` | `boolean` | default `false` |
 | `selfDeaf` | `boolean` | default `false` |
+| `receive` | `boolean` | turn receiving on right away, default `false` |
+
+Besides the events above, the connection emits `'speaking'` `(userId, speaking)` when the voice server reports that
+a participant started or stopped talking.
+
+### Migrating from 0.4
+
+0.5.0 replaces `@roamhq/wrtc` and `mediasoup-client` with node-datachannel. What changes for you:
+
+- **`'track'` hands out a different object.** It used to be a wrtc `MediaStreamTrack`; it is now a `RemoteAudioTrack`
+  (an `EventEmitter`) with `userId`, `producerId`, `readyState`, the events `'packet'` `(opus, { sequence, timestamp, ssrc })`
+  and `'ended'`, and the methods `createReadStream()` and `stop()`. Code such as `new RTCAudioSink(track)` no longer works.
+  To get PCM, decode the Opus packets yourself (`prism.opus.Decoder` with `@discordjs/opus` or `opusscript`; neither is a
+  dependency of lolka.js). `connection.receiver.subscribe(userId)` is the stream-shaped alternative.
+- **Listening to `'track'` turns receiving on.** Before, receiving was always on; now a bot that never asks for it does not
+  receive or decode anything.
+- **UDP is required** to reach the voice servers; the ICE-TCP fallback is gone.
+- **Node.js 18.20 or newer.**
+- `play()` accepts a second argument (`inputType`, `bitrate`); audio is now encoded to Opus once by ffmpeg (or sent as is for
+  Opus inputs) instead of being fed to libwebrtc as PCM. The bot goes quiet (no packets) while paused, idle and in silence.
+- New: `pause()`, `resume()`, `unpause()`, `paused`, `receiver`, `stats()`, `joinVoiceChannel({ receive })`, the `'speaking'` event.
+- Everything else (`joinVoiceChannel`, `awaitReady`, `rejoin`, `stop`, `destroy`, `kickGraceMs` and the
+  `ready` / `playing` / `idle` / `destroyed` / `error` events) is unchanged.
 
 ## Configuration
 

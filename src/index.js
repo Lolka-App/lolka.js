@@ -16,6 +16,8 @@ exports.WebhookClient = require('./client/WebhookClient');
 // Voice (WebRTC)
 exports.joinVoiceChannel = require('./client/voice/VoiceConnection').joinVoiceChannel;
 exports.VoiceConnection = require('./client/voice/VoiceConnection').VoiceConnection;
+exports.VoiceReceiver = require('./client/voice/media/Receiver').Receiver;
+exports.RemoteAudioTrack = require('./client/voice/media/Receiver').RemoteAudioTrack;
 
 // Errors
 exports.DiscordjsError = require('./errors/DJSError').DiscordjsError;
