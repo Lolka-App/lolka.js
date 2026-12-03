@@ -14,7 +14,7 @@ const EventEmitter = require('node:events');
 const { createReadStream } = require('node:fs');
 const { ensureVoiceDeps } = require('./deps');
 const { toFrames } = require('./opus');
-const { Pacer, TICK_MS } = require('./Pacer');
+const { Pacer } = require('./Pacer');
 
 const FRAME_SAMPLES = 960;
 const BUFFER_HIGH = 50; // 1 с: при полном буфере поток ставится на паузу
@@ -329,4 +329,4 @@ class OpusPlayback extends EventEmitter {
   }
 }
 
-module.exports = { OpusPlayback, createCounters, TICK_MS, INPUT_TYPES };
+module.exports = { OpusPlayback, createCounters, INPUT_TYPES };

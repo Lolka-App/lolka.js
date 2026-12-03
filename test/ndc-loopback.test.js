@@ -41,7 +41,11 @@ describe('node-datachannel loopback', () => {
     audio.parseSdpLine('a=extmap:6 urn:ietf:params:rtp-hdrext:ssrc-audio-level');
     const track = a.addTrack(audio);
     const received = [];
-    b.onTrack(remote => remote.onMessage(message => received.push(Buffer.from(message))));
+    const remotes = []; // обёртки Track надо держать: собранный GC Track перестаёт доставлять onMessage
+    b.onTrack(remote => {
+      remotes.push(remote);
+      remote.onMessage(message => received.push(Buffer.from(message)));
+    });
     a.setLocalDescription('offer');
 
     await waitFor(() => a.state() === 'connected' && b.state() === 'connected' && track.isOpen(), 15000, 'connection');
@@ -63,6 +67,7 @@ describe('node-datachannel loopback', () => {
       assert.equal(parsed.ssrc, ssrc);
       assert.equal(parsed.extensions.get(6)[0], i % 7 === 0 ? 127 : 30);
     });
+    assert.equal(remotes.length, 1);
     a.close();
     b.close();
   });

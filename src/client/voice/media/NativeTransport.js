@@ -178,7 +178,7 @@ class NativeRecvTransport extends NativePeer {
     this.consumers = [];
     this._version = 1;
     this._connectedOnce = false;
-    this._tracks = new Map(); // mid -> Track: ссылки не дают сборщику мусора забрать обёртки
+    this._tracks = new Map(); // mid -> { track, session }: ссылки не дают сборщику мусора забрать обёртки
     this._answerWaiters = [];
     this._chain = Promise.resolve();
     this.pc.onLocalDescription((sdp, type) => {
@@ -187,9 +187,10 @@ class NativeRecvTransport extends NativePeer {
       waiter?.(sdp);
     });
     this.pc.onTrack(track => {
-      track.setMediaHandler(new ndc.RtcpReceivingSession());
+      const session = new ndc.RtcpReceivingSession();
+      track.setMediaHandler(session);
       const mid = track.mid();
-      this._tracks.set(mid, track);
+      this._tracks.set(mid, { track, session });
       track.onMessage(message => {
         if (!this.closed) onRtp(Buffer.from(message), mid);
       });
