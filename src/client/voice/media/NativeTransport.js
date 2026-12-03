@@ -263,6 +263,7 @@ class NativeRecvTransport extends NativePeer {
       };
       waiter.timer = setTimeout(() => waiter.reject(new Error('voice negotiation timeout')), NEGOTIATION_TIMEOUT_MS);
     });
+    answered.catch(() => {}); // отказ без ожидающего (setRemoteDescription бросил) не должен стать unhandledRejection
     this._answerWaiters.push(waiter);
     try {
       this.pc.setRemoteDescription(buildRecvOffer(this.params, this.sections, this._version++), 'offer');
@@ -282,6 +283,7 @@ class NativeRecvTransport extends NativePeer {
         }
       }
     } catch (error) {
+      clearTimeout(waiter.timer);
       const index = this._answerWaiters.indexOf(waiter);
       if (index !== -1) this._answerWaiters.splice(index, 1);
       throw error;

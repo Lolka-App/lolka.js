@@ -4,11 +4,13 @@
 // появился слушатель 'track', вызван `receiver.subscribe()` или передан `receive: true`.
 
 const EventEmitter = require('node:events');
+const { debuglog } = require('node:util');
 const { Readable } = require('node:stream');
 const { NativeRecvTransport } = require('./NativeTransport');
 const { recvCapabilities } = require('./caps');
 const { parseRtp } = require('./rtp');
 
+const debug = debuglog('lolkajs-voice');
 const STREAM_HIGH_WATER_MARK = 100;
 
 /**
@@ -303,9 +305,14 @@ class RecvSession {
     try {
       await this._request('resumeConsumer', { consumerId: params.id });
     } catch (error) {
-      return failed(error);
+      await failed(error);
+      this._closeSection(transport, params.id); // failed() вернулся без ошибки: участник ушёл
+      return;
     }
-    if (gone()) return;
+    if (gone()) {
+      this._closeSection(transport, params.id);
+      return;
+    }
     const track = new RemoteAudioTrack({
       userId: String(userId),
       producerId,
@@ -338,6 +345,14 @@ class RecvSession {
     for (const entry of this._pending.values()) if (entry.consumerId === consumerId) entry.closed = true;
     const track = this._byConsumerId.get(consumerId);
     if (track) this._drop(track);
+  }
+
+  // Старый транспорт закрываем и на SFU (closeTransport), чтобы он не слал трафик в закрытый сокет.
+  // На SFU без этого метода ответ будет «неизвестный метод» — это только строка в debug-логе.
+  _closeServerTransport(transportId) {
+    this._request('closeTransport', { transportId }).catch(error => {
+      debug('closeTransport %s failed: %s', transportId, error?.message);
+    });
   }
 
   // Пересогласование закрытой секции: сбой не важен, если транспорт уже закрыт или пересоздан.
@@ -387,7 +402,10 @@ class RecvSession {
         const old = this._transport;
         this._transport = fresh;
         for (const [track, consumer] of bound) {
-          if (this._consumers.get(track.producerId) !== track) continue; // закрылся за время пересоздания
+          if (this._consumers.get(track.producerId) !== track) {
+            this._closeSection(fresh, consumer.id); // участник ушёл за время пересоздания
+            continue;
+          }
           this._byConsumerId.delete(track.consumerId);
           this._bySsrc.delete(track.ssrc);
           track.consumerId = consumer.id;
@@ -396,9 +414,11 @@ class RecvSession {
           this._bySsrc.set(track.ssrc, track);
         }
         old.close();
+        this._closeServerTransport(old.params.id);
         this.rebuilds++;
       } catch (error) {
         fresh.close();
+        this._closeServerTransport(params.id);
         throw error;
       }
     })()

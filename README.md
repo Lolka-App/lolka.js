@@ -132,11 +132,15 @@ The stream returned by `subscribe(userId)` ends when that participant's audio pr
 destroyed; it survives moves to another voice server. Participants who are already in the channel when receiving
 is turned on are delivered right away. The library does not decode Opus; PCM is up to you. `stream.dropped` counts packets dropped because you read too slowly.
 
-Participants that leave stay in the receive session as closed (inactive) media sections. When their number
-passes `VoiceConnection.recvRebuildThreshold` (128 by default) the library rebuilds the receive side: it
-opens a new receive transport and consumes the active participants again. Tracks and `subscribe()` streams keep
-working; at most a short gap in audio is possible while this happens. Closed consumers stay on the voice server
-until the session ends.
+Participants that leave are closed in the receive session (`m=audio 0`), but the native media section behind each
+of them stays in libdatachannel (about 40 KB each), so a long-running receiver would grow. Memory is bounded by
+rebuilding instead: when more than `VoiceConnection.recvRebuildThreshold` (128 by default) participants have left,
+the library opens a new receive transport, consumes the active participants again and switches to it. Tracks and
+`subscribe()` streams keep working; at most a short gap in audio is possible while this happens. The old transport is
+then closed on the voice server with the `closeTransport` signaling call so it stops sending media to a closed
+socket; a voice server that does not know this method answers with an error, which is only written to the
+`NODE_DEBUG=lolkajs-voice` log and never emitted as `'error'`. Consumers of participants who left are not closed
+individually on the server; they go away with their transport or with the session.
 
 ### Process-wide state
 

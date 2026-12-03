@@ -8,7 +8,7 @@
 //   silentRun сколько «тихих» кадров подряд ушло; на старте SILENT_RUN, то есть хвост не нужен
 //
 // Хвост тишины: когда звук прервался (пауза, stop, конец или смена источника, прогрев нового
-// источника, underrun), после последнего нетихого кадра в эфир уходят ещё (5 − silentRun)
+// источника), после последнего нетихого кадра в эфир уходят ещё (5 − silentRun)
 // кадров `F8 FF FE` с уровнем 127, чтобы декодер слушателя плавно ушёл в тишину. Потом пакетов нет.
 
 const EventEmitter = require('node:events');
@@ -79,8 +79,12 @@ class Sender extends EventEmitter {
 
   /** Остановить текущий источник без события 'idle'. */
   detach() {
+    this._paused = false;
     const playback = this._playback;
-    if (!playback) return;
+    if (!playback) {
+      this._update();
+      return;
+    }
     this._playback = null;
     playback.onChange = null;
     playback.stop();
@@ -176,8 +180,14 @@ class Sender extends EventEmitter {
         setImmediate(() => this.emit('idle', playback));
         continue;
       }
+      if (!frame && playback?.started) {
+        // underrun играющего источника: дыра во времени, как в Python; жёсткая тишина вместо PLC слушателю ни к чему
+        underrun = true;
+        this._sent = this._due;
+        this._needMarker = true;
+        break;
+      }
       if (!frame) {
-        if (playback?.started) underrun = true;
         if (this._silentRun >= SILENT_RUN) {
           this._sent = this._due;
           this._needMarker = true;

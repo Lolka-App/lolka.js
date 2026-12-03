@@ -867,12 +867,16 @@ describe('VoiceConnection receiving: robustness', () => {
       VoiceConnection.recvRebuildThreshold = 3;
       try {
         A.existing = [{ producerId: 'keep', userId: '9', kind: 'audio' }];
+        A.fail.closeTransport = true; // как старый SFU: «неизвестный метод» не должен стать error
         const { connection } = await ready(A, { receive: true });
+        const errors = [];
+        connection.on('error', error => errors.push(error.message));
         const stream = connection.receiver.subscribe('9');
         const kept = connection.receiver.tracks.get('keep');
         assert.ok(kept);
         const oldPc = recvPcs()[0];
         const oldSsrc = kept.ssrc;
+        const oldTransportId = connection._recv.transport.params.id;
         for (let i = 0; i < 3; i++) {
           A.notify(A.conns[0], 'newProducer', { producerId: `tmp${i}`, userId: '7', kind: 'audio' });
           await sleep(60);
@@ -900,6 +904,9 @@ describe('VoiceConnection receiving: robustness', () => {
         track.handlers.message(rtpFromPeer(kept.ssrc, 5, 55));
         assert.equal(stream.read()[1], 55, 'the subscription keeps working');
         assert.equal(connection.stats().consumers, 1);
+        const closes = A.requests.filter(r => r.method === 'closeTransport');
+        assert.deepEqual(closes.map(r => r.data), [{ transportId: oldTransportId }], 'the old recv transport is closed on the SFU');
+        assert.deepEqual(errors, [], 'a failing closeTransport is not an error');
         connection.destroy();
       } finally {
         VoiceConnection.recvRebuildThreshold = originalRecvThreshold;
@@ -927,5 +934,33 @@ describe('VoiceConnection receiving: robustness', () => {
       assert.deepEqual(errors, []);
       assert.equal(connection.receiver.tracks.size, 0);
       connection.destroy();
+    }));
+
+  it('a failed renegotiation leaves no timer that later rejects unhandled', () =>
+    withServers([], async () => {
+      const { NativeRecvTransport } = require('../src/client/voice/media/NativeTransport');
+      const unhandled = [];
+      const onUnhandled = reason => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      const realSetTimeout = global.setTimeout;
+      const timers = [];
+      global.setTimeout = (fn, ms, ...rest) => {
+        if (ms === 10000) {
+          timers.push(fn);
+          return { unref() {}, ref() {} };
+        }
+        return realSetTimeout(fn, ms, ...rest);
+      };
+      try {
+        const transport = new NativeRecvTransport({ name: 'broken', params: fixture.recvTransport, onRtp() {} });
+        await assert.rejects(transport.addConsumer({ id: 'x', producerId: 'p', rtpParameters: {} }, async () => ({})));
+        for (const fn of timers) fn(); // «через 10 с»: таймаут уже снят, отказа быть не должно
+        await sleep(30);
+        assert.deepEqual(unhandled, []);
+        transport.close();
+      } finally {
+        global.setTimeout = realSetTimeout;
+        process.off('unhandledRejection', onUnhandled);
+      }
     }));
 });

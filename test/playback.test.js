@@ -194,6 +194,36 @@ describe('Sender + OpusPlayback', () => {
     assert.equal(next.samples - sink.sent[lastSilent].samples, 16 * 960);
   });
 
+  it('a short underrun in the middle of a stream is a hole in time: no silence tail, a timestamp gap', async () => {
+    const source = new PassThrough({ objectMode: true });
+    const frame = n => Buffer.concat([Buffer.from([0xf8]), Buffer.alloc(30, n)]);
+    for (let i = 0; i < 10; i++) source.write(frame(i));
+    const { clock, sink, sender } = rig(source);
+    await settle();
+    await run(clock, 200);
+    const before = sink.sent.length;
+    assert.equal(before, 10);
+    await run(clock, 40); // дыра в 2 тика
+    for (let i = 10; i < 20; i++) source.write(frame(i));
+    await settle();
+    await run(clock, 300);
+    assert.equal(silentOf(sink).length, 0, 'no silence in a mid-stream underrun');
+    const next = sink.sent[before];
+    assert.equal(next.marker, true);
+    assert.ok(next.samples - sink.sent[before - 1].samples >= 3 * 960, `gap ${next.samples - sink.sent[before - 1].samples}`);
+    assert.ok(sender.counters.underruns >= 1);
+    sender.destroy();
+  });
+
+  it('detach() clears the paused flag', async () => {
+    const { sender } = rig(opusStream(100));
+    sender.pause();
+    assert.equal(sender.paused, true);
+    sender.detach();
+    assert.equal(sender.paused, false);
+    sender.destroy();
+  });
+
   it('counts underruns without losing frames or time', async () => {
     const { clock, sink, sender } = rig(opusStream(30, { delay: 30 }));
     await settle(200);
