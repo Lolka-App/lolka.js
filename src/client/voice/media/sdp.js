@@ -104,6 +104,10 @@ function buildRecvOffer(transport, sections, version) {
         `a=rtpmap:${codec.payloadType} opus/48000/2`,
         'a=inactive',
         `a=mid:${rp.mid}`,
+        `a=ice-ufrag:${transport.iceParameters.usernameFragment}`,
+        `a=ice-pwd:${transport.iceParameters.password}`,
+        'a=setup:actpass',
+        'a=rtcp-mux',
       ].join('\r\n');
     }
     const lines = [

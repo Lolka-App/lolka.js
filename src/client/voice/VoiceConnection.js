@@ -343,7 +343,7 @@ class VoiceConnection extends EventEmitter {
       check();
       const { producers } = await signaling.request('getProducers', {});
       check();
-      for (const p of producers) await this._consume(session, p.producerId, p.userId, p.kind);
+      for (const p of producers) await this._consume(session, p.producerId, p.userId, p.kind, p.peerId);
     })().catch(error => {
       // неудачное включение не залипает: следующий запрос приёма попробует снова
       if (this._recv === session) {
@@ -356,10 +356,10 @@ class VoiceConnection extends EventEmitter {
     return this._recvPromise;
   }
 
-  async _consume(session, producerId, userId, kind) {
+  async _consume(session, producerId, userId, kind, peerId) {
     if (kind !== 'audio' || this._recv !== session) return;
     try {
-      await session.consume(producerId, userId);
+      await session.consume(producerId, userId, peerId);
     } catch (error) {
       if (this._recv === session && !session.closed && this.listenerCount('error') > 0) this.emit('error', error);
     }
@@ -367,9 +367,11 @@ class VoiceConnection extends EventEmitter {
 
   async _onNotification(method, data) {
     if (method === 'newProducer') {
-      if (this._recv) await this._consume(this._recv, data.producerId, data.userId, data.kind);
+      if (this._recv) await this._consume(this._recv, data.producerId, data.userId, data.kind, data.peerId);
     } else if (method === 'producerClosed') {
       if (data.producerId) this._recv?.producerClosed(data.producerId);
+    } else if (method === 'peerClosed') {
+      this._recv?.peerClosed(data.peerId);
     } else if (method === 'consumerClosed') {
       this._recv?.consumerClosed(data.consumerId);
     } else if (method === 'peerTalking') {

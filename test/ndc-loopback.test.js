@@ -55,7 +55,7 @@ describe('node-datachannel loopback', () => {
     for (let i = 0; i < 50; i++) {
       const packet = stream.packet(Buffer.alloc(60 + i, i), i * 960, { silent: i % 7 === 0 });
       sent.push(packet);
-      assert.equal(track.sendMessageBinary(packet), true);
+      track.sendMessageBinary(packet); // потеря под нагрузкой видна по счёту принятых ниже
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     await waitFor(() => received.length >= 50, 5000, 'all packets');

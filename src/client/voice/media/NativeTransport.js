@@ -241,6 +241,8 @@ class NativeRecvTransport extends NativePeer {
     this._closeQueued = true;
     const task = this._chain.then(() => {
       this._closeQueued = false;
+      // libdatachannel не принимает offer без активных секций: закрытие последней ждёт следующего consume
+      if (!this.sections.some(s => !s.closed)) return undefined;
       return this._negotiate(request);
     });
     this._chain = task.catch(() => {});

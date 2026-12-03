@@ -889,4 +889,27 @@ describe('VoiceConnection receiving: robustness', () => {
         VoiceConnection.recvRebuildThreshold = originalRecvThreshold;
       }
     }));
+
+  it('peerClosed (a participant leaves without producerClosed) drops live tracks and cancels consumes in flight', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', peerId: 'peer-1', userId: '5', kind: 'audio' }];
+      const { connection } = await ready(A, { receive: true });
+      const errors = [];
+      const tracks = [];
+      connection.on('error', error => errors.push(error.message));
+      connection.on('track', track => tracks.push(track));
+      const live = connection.receiver.tracks.get('p1');
+      assert.equal(live.readyState, 'live');
+      A.delays.consume = 60;
+      A.notify(A.conns[0], 'newProducer', { producerId: 'p2', peerId: 'peer-2', userId: '6', kind: 'audio' });
+      await sleep(20);
+      A.notify(A.conns[0], 'peerClosed', { peerId: 'peer-2', userId: '6' });
+      A.notify(A.conns[0], 'peerClosed', { peerId: 'peer-1', userId: '5' });
+      await sleep(250);
+      assert.equal(live.readyState, 'ended');
+      assert.deepEqual(tracks, []);
+      assert.deepEqual(errors, []);
+      assert.equal(connection.receiver.tracks.size, 0);
+      connection.destroy();
+    }));
 });

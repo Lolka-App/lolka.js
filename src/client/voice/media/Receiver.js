@@ -182,6 +182,7 @@ class Receiver {
 }
 
 const DEFAULT_MAX_CLOSED_SECTIONS = 128;
+const CLOSE_GRACE_MS = 100;
 
 /**
  * Recv-сессия с одним голосовым сервером: транспорт + консьюмеры. Закрытые консьюмеры остаются
@@ -258,9 +259,9 @@ class RecvSession {
     while (this._rebuilding) await this._rebuilding;
   }
 
-  consume(producerId, userId) {
+  consume(producerId, userId, peerId = null) {
     if (this.closed || this._consumers.has(producerId) || this._pending.has(producerId)) return Promise.resolve();
-    const entry = { closed: false, consumerId: null, done: null };
+    const entry = { closed: false, consumerId: null, peerId, done: null };
     this._pending.set(producerId, entry);
     entry.done = this._consume(entry, producerId, userId).finally(() => this._pending.delete(producerId));
     return entry.done;
@@ -269,31 +270,40 @@ class RecvSession {
   // Закрытие продюсера/консьюмера во время consume: тихо выходим, трек не эмитим, ошибки не пробрасываем.
   async _consume(entry, producerId, userId) {
     const gone = () => this.closed || entry.closed;
+    // ответ-ошибка на consume может обогнать уведомление о закрытии продюсера: даём ему шанс дойти
+    const failed = async error => {
+      if (!gone()) await new Promise(resolve => setTimeout(resolve, CLOSE_GRACE_MS));
+      if (gone()) return;
+      throw error;
+    };
     await this._ready();
     if (gone()) return;
     const transport = this._transport;
-    const params = await this._request('consume', {
-      transportId: transport.params.id,
-      producerId,
-      rtpCapabilities: recvCapabilities(this._opus),
-    });
+    let params;
+    try {
+      params = await this._request('consume', {
+        transportId: transport.params.id,
+        producerId,
+        rtpCapabilities: recvCapabilities(this._opus),
+      });
+    } catch (error) {
+      return failed(error);
+    }
     entry.consumerId = params.id;
     if (gone()) return;
     try {
       await transport.addConsumer(params, this._request);
     } catch (error) {
-      if (gone()) return;
-      throw error;
+      return failed(error);
     }
     if (gone()) {
-      transport.closeConsumer(params.id, this._request).catch(this._onError);
+      this._closeSection(transport, params.id);
       return;
     }
     try {
       await this._request('resumeConsumer', { consumerId: params.id });
     } catch (error) {
-      if (gone()) return;
-      throw error;
+      return failed(error);
     }
     if (gone()) return;
     const track = new RemoteAudioTrack({
@@ -302,6 +312,7 @@ class RecvSession {
       consumerId: params.id,
       ssrc: params.rtpParameters.encodings[0].ssrc,
     });
+    track._peerId = entry.peerId;
     this._consumers.set(producerId, track);
     this._byConsumerId.set(params.id, track);
     this._bySsrc.set(track.ssrc, track);
@@ -316,10 +327,24 @@ class RecvSession {
     if (track) this._drop(track);
   }
 
+  // Участник вышел из комнаты: сервер шлёт peerClosed (producerClosed в этом случае нет).
+  peerClosed(peerId) {
+    if (!peerId) return;
+    for (const entry of this._pending.values()) if (entry.peerId === peerId) entry.closed = true;
+    for (const track of [...this._consumers.values()]) if (track._peerId === peerId) this._drop(track);
+  }
+
   consumerClosed(consumerId) {
     for (const entry of this._pending.values()) if (entry.consumerId === consumerId) entry.closed = true;
     const track = this._byConsumerId.get(consumerId);
     if (track) this._drop(track);
+  }
+
+  // Пересогласование закрытой секции: сбой не важен, если транспорт уже закрыт или пересоздан.
+  _closeSection(transport, consumerId) {
+    transport.closeConsumer(consumerId, this._request).catch(error => {
+      if (!transport.closed && !this.closed) this._onError(error);
+    });
   }
 
   _drop(track) {
@@ -328,7 +353,7 @@ class RecvSession {
     this._bySsrc.delete(track.ssrc);
     this._receiver._trackClosed(track);
     const transport = this._transport;
-    transport.closeConsumer(track.consumerId, this._request).catch(this._onError);
+    this._closeSection(transport, track.consumerId);
     if (transport.closedCount > this._maxClosed) this._rebuild();
   }
 
@@ -343,14 +368,20 @@ class RecvSession {
       try {
         const bound = [];
         for (const track of [...this._consumers.values()]) {
-          const consumer = await this._request('consume', {
-            transportId: params.id,
-            producerId: track.producerId,
-            rtpCapabilities: recvCapabilities(this._opus),
-          });
-          await fresh.addConsumer(consumer, this._request);
-          await this._request('resumeConsumer', { consumerId: consumer.id });
-          bound.push([track, consumer]);
+          try {
+            const consumer = await this._request('consume', {
+              transportId: params.id,
+              producerId: track.producerId,
+              rtpCapabilities: recvCapabilities(this._opus),
+            });
+            await fresh.addConsumer(consumer, this._request);
+            await this._request('resumeConsumer', { consumerId: consumer.id });
+            bound.push([track, consumer]);
+          } catch (error) {
+            // участник мог уйти за время пересоздания: уведомление о закрытии продюсера дойдёт с задержкой
+            await new Promise(resolve => setTimeout(resolve, CLOSE_GRACE_MS));
+            if (this._consumers.get(track.producerId) === track) throw error;
+          }
         }
         if (this.closed) throw new Error('voice session closed');
         const old = this._transport;
