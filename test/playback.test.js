@@ -4,10 +4,12 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createReadStream } = require('node:fs');
 const path = require('node:path');
+const { PassThrough } = require('node:stream');
 const { describe, it } = require('node:test');
 const prism = require('prism-media');
 const { opusPacketInfo } = require('../src/client/voice/media/opus');
 const { OpusPlayback } = require('../src/client/voice/media/OpusPlayback');
+const { Sender } = require('../src/client/voice/media/Sender');
 const { Pacer } = require('../src/client/voice/media/Pacer');
 const { createClock, createSink, opusStream, run, sleep } = require('./helpers');
 
@@ -17,13 +19,17 @@ function rig(input, options = {}) {
   const clock = createClock();
   const pacer = new Pacer(clock);
   const sink = createSink();
-  const playback = new OpusPlayback(input, { inputType: 'opus', pacer, now: clock.now, ...options });
-  playback.setSink(sink);
-  playback.events = [];
-  playback.on('idle', () => playback.events.push('idle'));
-  playback.on('error', error => playback.events.push(`error:${error.message}`));
-  return { clock, pacer, sink, playback };
+  const sender = new Sender({ pacer, now: clock.now });
+  const playback = new OpusPlayback(input, { inputType: 'opus', ...options });
+  sender.events = [];
+  sender.on('idle', () => sender.events.push('idle'));
+  playback.on('error', error => sender.events.push(`error:${error.message}`));
+  sender.attach(playback);
+  sender.setSink(sink);
+  return { clock, pacer, sink, sender, playback };
 }
+
+const silentOf = sink => sink.sent.filter(p => p.silent);
 
 async function settle(ms = 30) {
   await sleep(ms);
@@ -49,29 +55,30 @@ const hasFfmpeg = (() => {
   }
 })();
 
-describe('OpusPlayback', () => {
-  it('plays a 2 s Ogg/Opus fixture as one packet per 20 ms frame, 960 samples apart, then goes idle', async () => {
+describe('Sender + OpusPlayback', () => {
+  it('plays a 2 s Ogg/Opus fixture frame by frame, then a 5-packet silence tail, then goes idle', async () => {
     const expected = await fixturePacketCount();
     assert.ok(expected >= 100 && expected <= 101);
-    const { clock, pacer, sink, playback } = rig(FIXTURE, { inputType: 'ogg/opus' });
+    const { clock, pacer, sink, sender } = rig(FIXTURE, { inputType: 'ogg/opus' });
     await settle();
-    await run(clock, 2400);
-    assert.equal(sink.sent.length, expected);
-    assert.deepEqual(sink.sent.slice(0, 4).map(p => p.samples), [0, 960, 1920, 2880]);
+    await run(clock, 2600);
+    const voiced = sink.sent.filter(p => !p.silent);
+    assert.equal(voiced.length, expected);
+    assert.equal(silentOf(sink).length, 5);
     assert.ok(sink.sent.every((p, i) => p.samples === i * 960));
     assert.equal(sink.sent[0].marker, true);
     assert.equal(sink.sent[1].marker, false);
-    assert.deepEqual(playback.events, ['idle']);
+    assert.deepEqual(sender.events, ['idle']);
     assert.equal(pacer.size, 0);
-    assert.equal(playback.counters.packetsSent, expected);
-    assert.equal(playback.counters.drops, 0);
+    assert.equal(sender.counters.packetsSent, expected + 5);
+    assert.equal(sender.counters.drops, 0);
   });
 
   it('starts only after 5 buffered frames (100 ms)', async () => {
     const { clock, sink, playback } = rig(opusStream(4, { delay: 5 }));
     await settle(10);
-    clock.advance(200);
-    assert.ok(sink.sent.length <= 4);
+    await run(clock, 200);
+    assert.ok(sink.sent.filter(p => !p.silent).length <= 4);
     playback.stop();
   });
 
@@ -81,134 +88,171 @@ describe('OpusPlayback', () => {
     await settle();
     assert.ok(playback.queued >= 50 && playback.queued <= 60, `queued ${playback.queued}`);
     assert.equal(stream.isPaused(), true);
-    clock.advance(1000);
-    await settle();
+    await run(clock, 1000);
     assert.ok(playback.queued <= 60);
-    assert.ok(sink.sent.length >= 49);
     await run(clock, 10000);
-    assert.equal(sink.sent.length, 500);
+    assert.equal(sink.sent.filter(p => !p.silent).length, 500);
   });
 
-  it('sends nothing while paused, resumes from the same place with a timestamp gap and no burst', async () => {
-    const { clock, sink, playback } = rig(opusStream(300));
+  it('pause after a voiced frame sends exactly 5 silent packets, then nothing; resume continues from the same place', async () => {
+    const { clock, sink, sender, pacer } = rig(opusStream(300));
     await settle();
-    clock.advance(400);
+    await run(clock, 400);
     const before = sink.sent.length;
-    assert.ok(before >= 19 && before <= 21);
-    assert.equal(playback.pause(), true);
-    assert.equal(playback.paused, true);
-    clock.advance(1000);
-    assert.equal(sink.sent.length, before);
-    assert.equal(playback.resume(), true);
-    clock.advance(200);
-    const after = sink.sent.slice(before);
+    assert.ok(sink.sent.every(p => !p.silent));
+    assert.equal(sender.pause(), true);
+    assert.equal(sender.paused, true);
+    await run(clock, 1000);
+    const tail = sink.sent.slice(before);
+    assert.equal(tail.length, 5);
+    assert.ok(tail.every(p => p.silent && p.payload.equals(Buffer.from([0xf8, 0xff, 0xfe]))));
+    assert.deepEqual(tail.map(p => p.samples - tail[0].samples), [0, 960, 1920, 2880, 3840]);
+    assert.equal(pacer.size, 0, 'pacer is free after the tail');
+    assert.equal(sender.resume(), true);
+    await run(clock, 200);
+    const after = sink.sent.slice(before + 5);
     assert.ok(after.length >= 9 && after.length <= 11);
     assert.equal(after[0].marker, true);
-    // кадры идут подряд (ни один не потерян): payload продолжает счёт
-    assert.equal(sink.sent[before].payload[1], sink.sent[before - 1].payload[1] + 1);
-    // timestamp перескочил на время паузы
-    const gap = after[0].samples - sink.sent[before - 1].samples;
-    assert.ok(gap >= 960 + 48000 - 960 && gap <= 960 + 48000 + 1920, `gap ${gap}`);
-    assert.equal(playback.counters.bursts, 0);
-    playback.stop();
+    assert.equal(after[0].payload[1], sink.sent[before - 1].payload[1] + 1, 'frames continue without loss');
+    const gap = after[0].samples - tail.at(-1).samples;
+    assert.ok(gap >= 48000 - 7 * 960 && gap <= 48000 - 3 * 960, `gap ${gap}`); // пауза 1 с минус время хвоста
+    assert.equal(sender.counters.bursts, 0);
+    sender.destroy();
   });
 
-  it('after pause the pacer has no senders', async () => {
-    const { clock, pacer, playback } = rig(opusStream(300));
+  it('sends only the missing part of the tail when silence was already on air', async () => {
+    const { clock, sink, sender } = rig(opusStream(100, { silent: n => n >= 20 && n < 23 }));
     await settle();
-    clock.advance(100);
-    assert.equal(pacer.size, 1);
-    playback.pause();
-    assert.equal(pacer.size, 0);
-    assert.equal(pacer.running, false);
-    playback.stop();
+    await run(clock, 20 * 20 + 3 * 20 + 10); // голос, 3 тихих кадра
+    sender.pause();
+    await run(clock, 500);
+    assert.equal(silentOf(sink).length, 5, '3 from the stream + 2 of the tail');
+    sender.destroy();
   });
 
-  it('sends the first 5 silent packets and skips the rest, keeping the time gap', async () => {
-    const { clock, sink, playback } = rig(opusStream(40, { silent: n => n >= 10 && n < 30 }));
+  it('after stop() the tail goes out and no idle event follows', async () => {
+    const { clock, sink, sender } = rig(opusStream(300));
     await settle();
-    clock.advance(1000);
-    const silent = sink.sent.filter(p => p.silent);
-    assert.equal(silent.length, 5);
-    assert.equal(playback.counters.silentSkipped, 15);
-    const lastSilent = sink.sent.indexOf(silent.at(-1));
+    await run(clock, 200);
+    const before = sink.sent.length;
+    sender.detach();
+    await run(clock, 500);
+    assert.equal(sink.sent.length - before, 5);
+    assert.deepEqual(sender.events, []);
+  });
+
+  it('a track skip with a 300 ms warm-up of the next source gets exactly 5 silent packets', async () => {
+    const { clock, sink, sender } = rig(opusStream(300));
+    await settle();
+    await run(clock, 200);
+    const before = sink.sent.length;
+    const next = new PassThrough({ objectMode: true });
+    sender.attach(new OpusPlayback(next, { inputType: 'opus' }));
+    await run(clock, 300);
+    assert.equal(sink.sent.length - before, 5);
+    assert.ok(sink.sent.slice(before).every(p => p.silent));
+    for (let i = 0; i < 40; i++) next.write(Buffer.concat([Buffer.from([0xf8]), Buffer.alloc(30, 9)]));
+    await settle();
+    await run(clock, 200);
+    const resumed = sink.sent.slice(before + 5);
+    assert.ok(resumed.length >= 9 && resumed.every(p => !p.silent));
+    assert.ok(resumed[0].samples > sink.sent[before + 4].samples);
+    sender.destroy();
+  });
+
+  it('RTP clock never goes back between two play() calls and the gap equals the idle time', async () => {
+    const { clock, sink, sender } = rig(opusStream(10));
+    await settle();
+    await run(clock, 600);
+    assert.deepEqual(sender.events, ['idle']);
+    const lastSamples = sink.sent.at(-1).samples;
+    await run(clock, 2000);
+    const mark = sink.sent.length;
+    const next = new OpusPlayback(opusStream(10), { inputType: 'opus' });
+    sender.attach(next);
+    await settle();
+    await run(clock, 600);
+    const second = sink.sent.slice(mark);
+    assert.ok(second.length >= 10);
+    assert.ok(second[0].samples > lastSamples);
+    for (let i = 1; i < sink.sent.length; i++) assert.ok(sink.sent[i].samples > sink.sent[i - 1].samples, `ts at ${i}`);
+    const gap = (second[0].samples - lastSamples) / 48; // мс
+    assert.ok(gap > 1900 && gap < 2700, `gap ${gap} ms`);
+    sender.destroy();
+  });
+
+  it('sends the first 5 silent packets of a silent stretch and skips the rest, keeping the time gap', async () => {
+    const { clock, sink, sender } = rig(opusStream(40, { silent: n => n >= 10 && n < 30 }));
+    await settle();
+    await run(clock, 1200);
+    const inStream = sink.sent.slice(0, sink.sent.findIndex((p, i) => i > 10 && !p.silent));
+    assert.equal(inStream.filter(p => p.silent).length, 5);
+    assert.equal(sender.counters.silentSkipped, 15);
+    const lastSilent = sink.sent.findIndex((p, i) => i > 10 && !p.silent) - 1;
     const next = sink.sent[lastSilent + 1];
-    assert.equal(next.silent, false);
     assert.equal(next.marker, true);
-    assert.equal(next.samples - silent.at(-1).samples, 16 * 960); // 15 пропущенных + шаг самого пакета
+    assert.equal(next.samples - sink.sent[lastSilent].samples, 16 * 960);
   });
 
   it('counts underruns without losing frames or time', async () => {
-    const { clock, sink, playback } = rig(opusStream(30, { delay: 30 }));
+    const { clock, sink, sender } = rig(opusStream(30, { delay: 30 }));
     await settle(200);
-    clock.advance(1000);
-    assert.ok(playback.counters.underruns > 0);
+    await run(clock, 1000);
+    assert.ok(sender.counters.underruns > 0);
     await settle(1200);
-    clock.advance(1000);
-    await settle(100);
-    clock.advance(1000);
-    assert.equal(sink.sent.length, 30);
+    await run(clock, 2000);
+    assert.equal(sink.sent.filter(p => !p.silent).length, 30);
   });
 
-  it('catches up at most 3 packets per wake-up and resyncs after more than 10 frames of lag', async () => {
-    const { clock, sink, playback } = rig(opusStream(300));
+  it('catches up at most 3 packets per wake-up (counting bursts once) and resyncs after more than 10 frames of lag', async () => {
+    const { clock, sink, sender } = rig(opusStream(300));
     await settle();
-    clock.advance(200);
+    await run(clock, 200);
     const before = sink.sent.length;
-    clock.stall(100); // 5 тиков отставания
+    clock.stall(100);
     clock.advance(0);
     assert.ok(sink.sent.length - before <= 3, `burst ${sink.sent.length - before}`);
-    assert.ok(playback.counters.bursts >= 1);
-    assert.equal(playback.counters.resyncs, 0);
-    clock.advance(400);
-    clock.stall(400); // 20 тиков: больше 10 кадров
+    assert.equal(sender.counters.bursts, 1);
+    assert.equal(sender.counters.resyncs, 0);
+    await run(clock, 400);
+    clock.stall(400);
     clock.advance(0);
-    assert.equal(playback.counters.resyncs, 1);
-    assert.ok(playback.counters.lateTicks >= 1);
-    playback.stop();
+    assert.equal(sender.counters.resyncs, 1);
+    assert.ok(sender.counters.lateTicks >= 1);
+    sender.destroy();
   });
 
   it('keeps frames while the sink is not ready and drops nothing', async () => {
-    const { clock, sink, playback } = rig(opusStream(100));
+    const { clock, sink, sender } = rig(opusStream(100));
     await settle();
     sink.ready = false;
-    clock.advance(400);
+    await run(clock, 400);
     assert.equal(sink.sent.length, 0);
     sink.ready = true;
-    clock.advance(100);
+    await run(clock, 100);
     assert.ok(sink.sent.length >= 4);
     assert.equal(sink.sent[0].payload[1], 0);
     assert.equal(sink.sent[0].marker, true);
-    playback.stop();
+    sender.destroy();
   });
 
   it('counts drops when the sink refuses a packet', async () => {
-    const { clock, sink, playback } = rig(opusStream(10));
+    const { clock, sink, sender } = rig(opusStream(10));
     await settle();
     sink.ok = false;
-    clock.advance(100);
-    assert.ok(playback.counters.drops >= 4);
-    assert.equal(playback.counters.packetsSent, 0);
-    playback.stop();
+    await run(clock, 100);
+    assert.ok(sender.counters.drops >= 4);
+    assert.equal(sender.counters.packetsSent, 0);
+    sender.destroy();
   });
 
-  it('stop() ends silently, removes the pacer and tears the source down', async () => {
-    const { clock, pacer, playback } = rig(opusStream(300));
-    await settle();
-    clock.advance(100);
-    playback.stop();
-    assert.equal(pacer.size, 0);
-    clock.advance(200);
-    assert.deepEqual(playback.events, []);
-  });
-
-  it('reports source errors', async () => {
+  it('reports errors of a user Readable of Opus packets instead of crashing', async () => {
     const stream = opusStream(300);
-    const { playback } = rig(stream);
+    const { sender } = rig(stream);
     await settle();
-    // ошибка в Readable входе доходит до плеера
-    playback.onError(new Error('input broke'));
-    assert.deepEqual(playback.events, ['error:input broke']);
+    stream.emit('error', new Error('input broke'));
+    assert.deepEqual(sender.events, ['error:input broke']);
+    sender.destroy();
   });
 
   it('rejects bad arguments', () => {
@@ -219,11 +263,12 @@ describe('OpusPlayback', () => {
   });
 
   it('re-encodes arbitrary input with ffmpeg into 20 ms Opus packets', { skip: !hasFfmpeg }, async () => {
-    const { clock, sink, playback } = rig(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
+    const { clock, sink, sender, playback } = rig(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
     for (let i = 0; i < 100 && playback.queued < 50; i++) await sleep(50);
-    await run(clock, 2600);
-    assert.ok(sink.sent.length >= 95 && sink.sent.length <= 110, `packets ${sink.sent.length}`);
-    assert.deepEqual(playback.events, ['idle']);
-    assert.ok(sink.sent.every(p => opusPacketInfo(p.payload).frameSamples === 960));
+    await run(clock, 2800);
+    const voiced = sink.sent.filter(p => !p.silent);
+    assert.ok(voiced.length >= 95 && voiced.length <= 110, `packets ${voiced.length}`);
+    assert.deepEqual(sender.events, ['idle']);
+    assert.ok(voiced.every(p => opusPacketInfo(p.payload).frameSamples === 960));
   });
 });

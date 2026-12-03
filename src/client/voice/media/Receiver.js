@@ -77,6 +77,7 @@ class Receiver {
     this._connection = connection;
     this._tracks = new Map(); // producerId -> RemoteAudioTrack
     this._subscriptions = new Map(); // userId -> Set<Readable>
+    this._destroyed = false;
   }
 
   /** Живые треки по producerId. */
@@ -85,14 +86,14 @@ class Receiver {
   }
 
   /**
-   * Opus-пакеты участника (objectMode). Включает приём. Поток закрывается, когда закрывается
-   * продюсер участника или уничтожено соединение.
+   * Opus-пакеты участника (objectMode), `stream.dropped` — сколько пакетов отброшено при
+   * переполнении. Включает приём. Поток закрывается, когда закрывается продюсер участника или
+   * уничтожено соединение; после destroy() возвращается сразу закрытый поток.
    * @param {string} userId
    * @returns {import('node:stream').Readable}
    */
   subscribe(userId) {
     userId = String(userId);
-    this._connection._enableReceive();
     const stream = new Readable({
       objectMode: true,
       highWaterMark: STREAM_HIGH_WATER_MARK,
@@ -102,13 +103,20 @@ class Receiver {
         callback(error);
       },
     });
+    stream.dropped = 0;
+    stream._ended = false;
+    if (this._destroyed) {
+      stream._ended = true;
+      stream.push(null);
+      return stream;
+    }
+    this._connection._enableReceive();
     let set = this._subscriptions.get(userId);
     if (!set) {
       set = new Set();
       this._subscriptions.set(userId, set);
     }
     set.add(stream);
-    stream.dropped = 0;
     for (const track of this._tracks.values()) if (track.userId === userId) this._attach(track, stream);
     return stream;
   }
@@ -118,10 +126,20 @@ class Receiver {
     set?.delete(stream);
     if (set?.size === 0) this._subscriptions.delete(userId);
     stream._detach?.();
+    stream._detach = null;
+  }
+
+  // Заканчиваем поток один раз: после push(null) писать в него нельзя (ERR_STREAM_PUSH_AFTER_EOF).
+  _endStream(userId, stream) {
+    if (stream._ended) return;
+    stream._ended = true;
+    this._unlink(userId, stream);
+    stream.push(null);
   }
 
   _attach(track, stream) {
     const onPacket = opus => {
+      if (stream._ended || stream.destroyed) return;
       if (stream.readableLength >= STREAM_HIGH_WATER_MARK * 2) stream.dropped++;
       else stream.push(opus);
     };
@@ -144,7 +162,7 @@ class Receiver {
     track._end();
     const alive = [...this._tracks.values()].some(t => t.userId === track.userId && t.readyState === 'live');
     if (alive) return;
-    for (const stream of [...(this._subscriptions.get(track.userId) ?? [])]) stream.push(null);
+    for (const stream of [...(this._subscriptions.get(track.userId) ?? [])]) this._endStream(track.userId, stream);
   }
 
   // Сессия закрыта (переезд): треки заканчиваются, подписки остаются и подключатся к новым трекам.
@@ -156,13 +174,20 @@ class Receiver {
   }
 
   _destroy() {
+    this._destroyed = true;
     this._sessionClosed();
-    for (const set of this._subscriptions.values()) for (const stream of [...set]) stream.push(null);
+    for (const [userId, set] of [...this._subscriptions]) for (const stream of [...set]) this._endStream(userId, stream);
     this._subscriptions.clear();
   }
 }
 
-/** Recv-сессия с одним голосовым сервером: транспорт + консьюмеры. */
+const DEFAULT_MAX_CLOSED_SECTIONS = 128;
+
+/**
+ * Recv-сессия с одним голосовым сервером: транспорт + консьюмеры. Закрытые консьюмеры остаются
+ * в SDP как `m=audio 0`; когда их больше порога, транспорт пересоздаётся (новый recv-транспорт,
+ * активные продюсеры consume заново, объекты треков и подписки сохраняются).
+ */
 class RecvSession {
   /**
    * @param {Object} options
@@ -171,19 +196,25 @@ class RecvSession {
    * @param {string} options.name
    * @param {Receiver} options.receiver
    * @param {(track: RemoteAudioTrack) => void} options.onTrack
+   * @param {(error: Error) => void} [options.onError] ошибки фоновых операций (закрытие, пересоздание)
+   * @param {number} [options.maxClosedSections]
    */
-  constructor({ request, opus, name, receiver, onTrack }) {
+  constructor({ request, opus, name, receiver, onTrack, onError, maxClosedSections = DEFAULT_MAX_CLOSED_SECTIONS }) {
     this._request = request;
     this._opus = opus;
     this._name = name;
     this._receiver = receiver;
     this._onTrack = onTrack;
-    this._consumers = new Map(); // producerId -> { track, consumerId }
+    this._onError = onError ?? (() => {});
+    this._maxClosed = maxClosedSections;
+    this._consumers = new Map(); // producerId -> RemoteAudioTrack
     this._byConsumerId = new Map();
     this._bySsrc = new Map();
-    this._pending = new Set();
+    this._pending = new Map(); // producerId -> { closed, consumerId, done }
     this._transport = null;
     this._starting = null;
+    this._rebuilding = null;
+    this.rebuilds = 0;
     this.closed = false;
   }
 
@@ -191,19 +222,27 @@ class RecvSession {
     return this._consumers.size;
   }
 
+  get transport() {
+    return this._transport;
+  }
+
   start() {
     this._starting = this._start();
     return this._starting;
   }
 
-  async _start() {
-    const params = await this._request('createWebRtcTransport', { direction: 'recv', bwe: false });
-    if (this.closed) return;
-    this._transport = new NativeRecvTransport({
+  _newTransport(params) {
+    return new NativeRecvTransport({
       name: `${this._name}-recv`,
       params,
       onRtp: rtp => this._onRtp(rtp),
     });
+  }
+
+  async _start() {
+    const params = await this._request('createWebRtcTransport', { direction: 'recv', bwe: false });
+    if (this.closed) return;
+    this._transport = this._newTransport(params);
   }
 
   _onRtp(buf) {
@@ -214,45 +253,71 @@ class RecvSession {
     track?._push(packet.payload, { sequence: packet.sequence, timestamp: packet.timestamp, ssrc: packet.ssrc });
   }
 
-  async consume(producerId, userId) {
-    if (this.closed || this._consumers.has(producerId) || this._pending.has(producerId)) return;
-    this._pending.add(producerId);
+  async _ready() {
+    await this._starting;
+    while (this._rebuilding) await this._rebuilding;
+  }
+
+  consume(producerId, userId) {
+    if (this.closed || this._consumers.has(producerId) || this._pending.has(producerId)) return Promise.resolve();
+    const entry = { closed: false, consumerId: null, done: null };
+    this._pending.set(producerId, entry);
+    entry.done = this._consume(entry, producerId, userId).finally(() => this._pending.delete(producerId));
+    return entry.done;
+  }
+
+  // Закрытие продюсера/консьюмера во время consume: тихо выходим, трек не эмитим, ошибки не пробрасываем.
+  async _consume(entry, producerId, userId) {
+    const gone = () => this.closed || entry.closed;
+    await this._ready();
+    if (gone()) return;
+    const transport = this._transport;
+    const params = await this._request('consume', {
+      transportId: transport.params.id,
+      producerId,
+      rtpCapabilities: recvCapabilities(this._opus),
+    });
+    entry.consumerId = params.id;
+    if (gone()) return;
     try {
-      await this._starting;
-      const transport = this._transport;
-      if (this.closed || !transport) return;
-      const params = await this._request('consume', {
-        transportId: transport.params.id,
-        producerId,
-        rtpCapabilities: recvCapabilities(this._opus),
-      });
-      if (this.closed) return;
       await transport.addConsumer(params, this._request);
-      if (this.closed) return;
-      await this._request('resumeConsumer', { consumerId: params.id });
-      if (this.closed) return;
-      const track = new RemoteAudioTrack({
-        userId: String(userId),
-        producerId,
-        consumerId: params.id,
-        ssrc: params.rtpParameters.encodings[0].ssrc,
-      });
-      this._consumers.set(producerId, track);
-      this._byConsumerId.set(params.id, track);
-      this._bySsrc.set(track.ssrc, track);
-      this._receiver._trackAdded(track);
-      this._onTrack(track);
-    } finally {
-      this._pending.delete(producerId);
+    } catch (error) {
+      if (gone()) return;
+      throw error;
     }
+    if (gone()) {
+      transport.closeConsumer(params.id, this._request).catch(this._onError);
+      return;
+    }
+    try {
+      await this._request('resumeConsumer', { consumerId: params.id });
+    } catch (error) {
+      if (gone()) return;
+      throw error;
+    }
+    if (gone()) return;
+    const track = new RemoteAudioTrack({
+      userId: String(userId),
+      producerId,
+      consumerId: params.id,
+      ssrc: params.rtpParameters.encodings[0].ssrc,
+    });
+    this._consumers.set(producerId, track);
+    this._byConsumerId.set(params.id, track);
+    this._bySsrc.set(track.ssrc, track);
+    this._receiver._trackAdded(track);
+    this._onTrack(track);
   }
 
   producerClosed(producerId) {
+    const pending = this._pending.get(producerId);
+    if (pending) pending.closed = true;
     const track = this._consumers.get(producerId);
     if (track) this._drop(track);
   }
 
   consumerClosed(consumerId) {
+    for (const entry of this._pending.values()) if (entry.consumerId === consumerId) entry.closed = true;
     const track = this._byConsumerId.get(consumerId);
     if (track) this._drop(track);
   }
@@ -262,11 +327,62 @@ class RecvSession {
     this._byConsumerId.delete(track.consumerId);
     this._bySsrc.delete(track.ssrc);
     this._receiver._trackClosed(track);
+    const transport = this._transport;
+    transport.closeConsumer(track.consumerId, this._request).catch(this._onError);
+    if (transport.closedCount > this._maxClosed) this._rebuild();
+  }
+
+  // Пересоздание recv-стороны: новый транспорт, активные продюсеры consume заново, треки сохраняются.
+  _rebuild() {
+    if (this._rebuilding || this.closed) return;
+    this._rebuilding = (async () => {
+      await Promise.allSettled([...this._pending.values()].map(entry => entry.done));
+      if (this.closed) return;
+      const params = await this._request('createWebRtcTransport', { direction: 'recv', bwe: false });
+      const fresh = this._newTransport(params);
+      try {
+        const bound = [];
+        for (const track of [...this._consumers.values()]) {
+          const consumer = await this._request('consume', {
+            transportId: params.id,
+            producerId: track.producerId,
+            rtpCapabilities: recvCapabilities(this._opus),
+          });
+          await fresh.addConsumer(consumer, this._request);
+          await this._request('resumeConsumer', { consumerId: consumer.id });
+          bound.push([track, consumer]);
+        }
+        if (this.closed) throw new Error('voice session closed');
+        const old = this._transport;
+        this._transport = fresh;
+        for (const [track, consumer] of bound) {
+          if (this._consumers.get(track.producerId) !== track) continue; // закрылся за время пересоздания
+          this._byConsumerId.delete(track.consumerId);
+          this._bySsrc.delete(track.ssrc);
+          track.consumerId = consumer.id;
+          track.ssrc = consumer.rtpParameters.encodings[0].ssrc;
+          this._byConsumerId.set(track.consumerId, track);
+          this._bySsrc.set(track.ssrc, track);
+        }
+        old.close();
+        this.rebuilds++;
+      } catch (error) {
+        fresh.close();
+        throw error;
+      }
+    })()
+      .catch(error => {
+        if (!this.closed) this._onError(error);
+      })
+      .finally(() => {
+        this._rebuilding = null;
+      });
   }
 
   close() {
     if (this.closed) return;
     this.closed = true;
+    for (const entry of this._pending.values()) entry.closed = true;
     this._consumers.clear();
     this._byConsumerId.clear();
     this._bySsrc.clear();

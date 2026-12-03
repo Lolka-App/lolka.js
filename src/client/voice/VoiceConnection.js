@@ -10,7 +10,7 @@
 //   const conn = joinVoiceChannel({ channelId, guildId, adapterCreator });
 //   await conn.awaitReady();
 //   conn.play('song.mp3');                       // путь к файлу или Readable-поток
-//   conn.pause(); conn.resume();                 // на паузе в эфир не уходит ни одного пакета
+//   conn.pause(); conn.resume();                 // после короткого хвоста тишины пакетов нет
 //   conn.on('track', (track, userId) => {});     // приём чужого звука (RemoteAudioTrack), включает приём
 //   conn.receiver.subscribe(userId);             // Readable с Opus-пакетами участника, включает приём
 //   conn.destroy();
@@ -20,7 +20,8 @@ const { ensureVoiceDeps } = require('./media/deps');
 const { VoiceSignaling } = require('./VoiceSignaling');
 const { opusFromCaps, produceRtpParameters } = require('./media/caps');
 const { NativeSendTransport } = require('./media/NativeTransport');
-const { OpusPlayback, createCounters } = require('./media/OpusPlayback');
+const { OpusPlayback } = require('./media/OpusPlayback');
+const { Sender } = require('./media/Sender');
 const { Receiver, RecvSession } = require('./media/Receiver');
 const { RtpStream, randomU32 } = require('./media/rtp');
 
@@ -64,8 +65,14 @@ class VoiceConnection extends EventEmitter {
     this._recvPromise = null;
     this._wantReceive = Boolean(receive);
     this._canPlay = false;
-    this._counters = createCounters();
-    this._playback = null; // переживает переезд: к нему подключается sink новой сессии
+    this._sender = new Sender(); // часы и отправка в пейсере; переживает play() и переезд
+    this._playback = null; // текущий источник; к отправителю при переезде подключается новый sink
+    this._startPending = 0;
+    this._sender.on('idle', playback => {
+      if (this._playback !== playback) return;
+      this._playback = null;
+      this.emit('idle');
+    });
 
     /**
      * Приёмник чужого звука: `subscribe(userId)` и треки участников. Пока приём не запрошен
@@ -229,6 +236,15 @@ class VoiceConnection extends EventEmitter {
     }
   }
   async _start(migration) {
+    this._startPending++;
+    try {
+      await this._startSession(migration);
+    } finally {
+      this._startPending--;
+    }
+  }
+
+  async _startSession(migration) {
     const check = () => {
       if (migration !== this._migration || this._destroyed) throw new Error('voice session superseded');
     };
@@ -273,7 +289,7 @@ class VoiceConnection extends EventEmitter {
       },
       send: (payload, samples, silent, marker) => transport.send(rtp.packet(payload, samples, { silent, marker })),
     };
-    this._playback?.setSink(this._sink);
+    this._sender.setSink(this._sink);
 
     if (this._wantReceive) await (this._recvPromise ?? this._startReceive(check));
   }
@@ -302,7 +318,9 @@ class VoiceConnection extends EventEmitter {
     this._startReceive(() => {
       if (migration !== this._migration || this._destroyed) throw new Error('voice session superseded');
     }).catch(error => {
-      if (migration === this._migration && !this._destroyed && this.listenerCount('error') > 0) this.emit('error', error);
+      // во время старта ошибку приёма отдаёт сам старт (и уничтожает соединение), второй раз не эмитим
+      if (this._startPending > 0 || migration !== this._migration || this._destroyed) return;
+      if (this.listenerCount('error') > 0) this.emit('error', error);
     });
   }
 
@@ -313,7 +331,11 @@ class VoiceConnection extends EventEmitter {
       opus: this._opus,
       name: `lolka-${this.guildId}`,
       receiver: this.receiver,
+      maxClosedSections: VoiceConnection.recvRebuildThreshold,
       onTrack: track => this.emit('track', track, track.userId, track.producerId),
+      onError: error => {
+        if (this._recv === session && this.listenerCount('error') > 0) this.emit('error', error);
+      },
     });
     this._recv = session;
     this._recvPromise = (async () => {
@@ -322,7 +344,15 @@ class VoiceConnection extends EventEmitter {
       const { producers } = await signaling.request('getProducers', {});
       check();
       for (const p of producers) await this._consume(session, p.producerId, p.userId, p.kind);
-    })();
+    })().catch(error => {
+      // неудачное включение не залипает: следующий запрос приёма попробует снова
+      if (this._recv === session) {
+        this._recv = null;
+        this._recvPromise = null;
+      }
+      session.close();
+      throw error;
+    });
     return this._recvPromise;
   }
 
@@ -378,24 +408,23 @@ class VoiceConnection extends EventEmitter {
   play(input, { inputType, bitrate } = {}) {
     if (!this._canPlay || this._destroyed) throw new Error('voice connection is not ready');
     this.stop();
-    const playback = new OpusPlayback(input, { inputType, bitrate, counters: this._counters });
+    const playback = new OpusPlayback(input, { inputType, bitrate });
     playback.on('error', error => {
-      if (this._playback === playback) this._playback = null;
-      this.emit('error', error);
-    });
-    playback.on('idle', () => {
       if (this._playback !== playback) return;
       this._playback = null;
-      this.emit('idle');
+      this._sender.detach();
+      // как в 0.4.4: после ошибки источника соединение сообщает 'idle'
+      setImmediate(() => this.emit('idle'));
+      this.emit('error', error);
     });
     this._playback = playback;
-    playback.setSink(this._sink);
+    this._sender.attach(playback);
     this.emit('playing');
   }
 
   /** Остановить текущее воспроизведение. */
   stop() {
-    this._playback?.stop();
+    this._sender.detach();
     this._playback = null;
   }
 
@@ -404,7 +433,7 @@ class VoiceConnection extends EventEmitter {
    * @returns {boolean} Изменилось ли состояние
    */
   pause() {
-    return this._playback?.pause() ?? false;
+    return this._sender.pause();
   }
 
   /**
@@ -412,7 +441,7 @@ class VoiceConnection extends EventEmitter {
    * @returns {boolean} Изменилось ли состояние
    */
   resume() {
-    return this._playback?.resume() ?? false;
+    return this._sender.resume();
   }
 
   /** Алиас {@link VoiceConnection#resume}. */
@@ -422,7 +451,7 @@ class VoiceConnection extends EventEmitter {
 
   /** Воспроизведение на паузе. */
   get paused() {
-    return this._playback?.paused ?? false;
+    return this._sender.paused;
   }
 
   /**
@@ -440,7 +469,7 @@ class VoiceConnection extends EventEmitter {
       transportState: this._sendTransport?.state ?? null,
       receiving: Boolean(this._recv),
       consumers: this._recv?.consumerCount ?? 0,
-      ...this._counters,
+      ...this._sender.counters,
     };
   }
 
@@ -471,6 +500,7 @@ class VoiceConnection extends EventEmitter {
     this._kickTimer = null;
     this.stop();
     this._closeSession();
+    this._sender.destroy();
     this._canPlay = false;
     this.receiver._destroy();
     if (!this._readyAnnounced) this._readyReject(new Error('voice connection destroyed'));
@@ -480,7 +510,7 @@ class VoiceConnection extends EventEmitter {
 
   /** Закрыть сессию с текущим голосовым сервером, не трогая плеер: его sink заменит новая сессия. */
   _closeSession() {
-    this._playback?.setSink(null);
+    this._sender.setSink(null);
     this._sink = null;
     this._recv?.close();
     this._recv = null;
@@ -528,5 +558,12 @@ function joinVoiceChannel(options) {
  * @type {number}
  */
 VoiceConnection.kickGraceMs = DEFAULT_KICK_GRACE_MS;
+
+/**
+ * How many closed (`m=audio 0`) receive sections a connection tolerates before it rebuilds its receive
+ * transport (consuming the active participants again; tracks and subscriptions survive).
+ * @type {number}
+ */
+VoiceConnection.recvRebuildThreshold = 128;
 
 module.exports = { VoiceConnection, joinVoiceChannel };

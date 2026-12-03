@@ -82,8 +82,9 @@ client.login('token');
 
 Leave the channel with `connection.destroy()`, and stop playback (without leaving) with
 `connection.stop()`. `connection.pause()` / `connection.resume()` (alias `unpause()`) pause and continue
-playback; while paused, while idle, and during silence inside a stream the bot sends no packets at all and
-its speaking indicator goes out. `connection.paused` tells whether playback is paused.
+playback. When the sound stops (pause, `stop()`, end of the source, switching to the next track) the bot sends
+five short silence packets so the listener's decoder fades out smoothly, and then nothing at all: while paused,
+idle, or during longer silence inside a stream there are no packets and the speaking indicator goes out. `connection.paused` tells whether playback is paused.
 
 ### Playing audio
 
@@ -107,7 +108,8 @@ code blocks the event loop for long, expect `lateTicks`/`bursts` to grow and aud
 ### Receiving audio
 
 Receiving is off until you ask for it: the bot does not create a receive transport and does not consume anybody's
-audio. Any of these turns it on (it then stays on until the connection moves to another voice server or is destroyed):
+audio. Any of these turns it on (it then stays on until the connection moves to another voice server or is destroyed; the voice server has no way
+to close a consumer, so the library only stops listening to participants who left):
 
 - `joinVoiceChannel({ ..., receive: true })`;
 - adding a `'track'` listener;
@@ -128,7 +130,19 @@ connection.on('track', (track, userId, producerId) => {
 
 The stream returned by `subscribe(userId)` ends when that participant's audio producer closes or the connection is
 destroyed; it survives moves to another voice server. Participants who are already in the channel when receiving
-is turned on are delivered right away. The library does not decode Opus; PCM is up to you.
+is turned on are delivered right away. The library does not decode Opus; PCM is up to you. `stream.dropped` counts packets dropped because you read too slowly.
+
+Participants that leave stay in the receive session as closed (inactive) media sections. When their number
+passes `VoiceConnection.recvRebuildThreshold` (128 by default) the library rebuilds the receive side: it
+opens a new receive transport and consumes the active participants again. Tracks and `subscribe()` streams keep
+working; at most a short gap in audio is possible while this happens. Closed consumers stay on the voice server
+until the session ends.
+
+### Process-wide state
+
+node-datachannel keeps global native threads. When the last voice connection of the process closes, lolka.js
+calls node-datachannel's global `cleanup()` so the process can exit; if your bot uses node-datachannel on its
+own, do not rely on peer connections staying alive after the last lolka voice connection is gone.
 
 ### Moves and reconnects
 
@@ -170,7 +184,7 @@ a participant started or stopped talking.
 - **UDP is required** to reach the voice servers; the ICE-TCP fallback is gone.
 - **Node.js 18.20 or newer.**
 - `play()` accepts a second argument (`inputType`, `bitrate`); audio is now encoded to Opus once by ffmpeg (or sent as is for
-  Opus inputs) instead of being fed to libwebrtc as PCM. The bot goes quiet (no packets) while paused, idle and in silence.
+  Opus inputs) instead of being fed to libwebrtc as PCM. After a short silence tail (five packets) the bot sends nothing while paused, idle and in silence.
 - New: `pause()`, `resume()`, `unpause()`, `paused`, `receiver`, `stats()`, `joinVoiceChannel({ receive })`, the `'speaking'` event.
 - Everything else (`joinVoiceChannel`, `awaitReady`, `rejoin`, `stop`, `destroy`, `kickGraceMs` and the
   `ready` / `playing` / `idle` / `destroyed` / `error` events) is unchanged.

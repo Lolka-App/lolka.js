@@ -76,13 +76,14 @@ function buildSendAnswer(transport, opus, parameters) {
 
 /**
  * Remote offer для recv-транспорта: по m-секции на консьюмер (параметры — из ответа `consume`).
- * Секции только добавляются: уже согласованные остаются в прежнем порядке.
+ * Секции только добавляются, порядок не меняется; закрытая секция остаётся как `m=audio 0` + `a=inactive`
+ * и не входит в BUNDLE.
  * @param {Object} transport ответ createWebRtcTransport
- * @param {Object[]} consumers ответы consume ({ id, producerId, rtpParameters })
+ * @param {{ consumer: Object, closed: boolean }[]} sections
  * @param {number} version номер версии SDP (растёт с каждым пересогласованием)
  */
-function buildRecvOffer(transport, consumers, version) {
-  const mids = consumers.map(c => c.rtpParameters.mid);
+function buildRecvOffer(transport, sections, version) {
+  const mids = sections.filter(section => !section.closed).map(section => section.consumer.rtpParameters.mid);
   const head = [
     'v=0',
     `o=lolka.js 10000 ${version} IN IP4 0.0.0.0`,
@@ -91,11 +92,20 @@ function buildRecvOffer(transport, consumers, version) {
     'a=ice-lite',
     fingerprintLine(transport),
     'a=msid-semantic: WMS *',
-    `a=group:BUNDLE ${mids.join(' ')}`,
   ];
-  const sections = consumers.map(consumer => {
+  if (mids.length > 0) head.push(`a=group:BUNDLE ${mids.join(' ')}`);
+  const blocks = sections.map(({ consumer, closed }) => {
     const rp = consumer.rtpParameters;
     const codec = rp.codecs[0];
+    if (closed) {
+      return [
+        `m=audio 0 UDP/TLS/RTP/SAVPF ${codec.payloadType}`,
+        'c=IN IP4 0.0.0.0',
+        `a=rtpmap:${codec.payloadType} opus/48000/2`,
+        'a=inactive',
+        `a=mid:${rp.mid}`,
+      ].join('\r\n');
+    }
     const lines = [
       `m=audio 7 UDP/TLS/RTP/SAVPF ${codec.payloadType}`,
       connectionLine(transport),
@@ -110,7 +120,7 @@ function buildRecvOffer(transport, consumers, version) {
     lines.push(`a=ssrc:${rp.encodings[0].ssrc} cname:${rp.rtcp.cname}`);
     return lines.join('\r\n');
   });
-  return [...head, ...sections].join('\r\n') + '\r\n';
+  return [...head, ...blocks].join('\r\n') + '\r\n';
 }
 
 /** Отпечаток DTLS из локального SDP (для connectTransport). */

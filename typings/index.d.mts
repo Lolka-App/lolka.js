@@ -8183,6 +8183,8 @@ export class RemoteAudioTrack extends EventEmitter {
   private constructor();
   public readonly userId: string;
   public readonly producerId: string;
+  public readonly consumerId: string;
+  public readonly ssrc: number;
   public readonly readyState: 'live' | 'ended';
   public createReadStream(): Readable;
   public stop(): void;
@@ -8192,14 +8194,17 @@ export class RemoteAudioTrack extends EventEmitter {
   public once(event: 'ended', listener: () => void): this;
 }
 
+export type VoiceSubscriptionStream = Readable & { dropped: number };
+
 export class VoiceReceiver {
   private constructor();
   public readonly tracks: ReadonlyMap<string, RemoteAudioTrack>;
-  public subscribe(userId: string): Readable;
+  public subscribe(userId: string): VoiceSubscriptionStream;
 }
 
 export class VoiceConnection extends EventEmitter {
   public static kickGraceMs: number;
+  public static recvRebuildThreshold: number;
   private constructor(options: VoiceConnectionOptions);
   public channelId: string;
   public guildId: string;

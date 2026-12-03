@@ -92,8 +92,8 @@ class FakePeerConnection {
     setTimeout(() => {
       if (this.closed) return;
       if (type === 'offer') {
-        for (const [, mid] of sdp.matchAll(/^a=mid:(\S+)/gm)) {
-          if (this.tracks.has(mid)) continue;
+        for (const [, port, mid] of sdp.matchAll(/^m=audio (\d+) [^\r\n]*\r\n(?:[^m][^\r\n]*\r\n)*?a=mid:(\S+)/gm)) {
+          if (port === '0' || this.tracks.has(mid)) continue;
           const track = new FakeTrack(mid);
           this.tracks.set(mid, track);
           this.handlers.track?.(track);
@@ -158,6 +158,7 @@ const { VoiceConnection, joinVoiceChannel } = require('../src/client/voice/Voice
 const { Pacer } = require('../src/client/voice/media/Pacer');
 
 VoiceConnection.kickGraceMs = 50;
+const originalRecvThreshold = VoiceConnection.recvRebuildThreshold;
 
 let transportCounter = 0;
 function makeServer(name, { delays = {}, fail = {}, producers = [] } = {}) {
@@ -176,7 +177,9 @@ function makeServer(name, { delays = {}, fail = {}, producers = [] } = {}) {
         if (ws.readyState !== WebSocket.OPEN) return;
         let data = {};
         let error;
-        if (server.fail[message.method]) error = `fail ${message.method}`;
+        if (server.fail[message.method] || (server.failRecv && message.method === 'createWebRtcTransport' && message.data.direction === 'recv')) {
+          error = `fail ${message.method}`;
+        }
         else if (message.method === 'getRouterRtpCapabilities') data = fixture.routerRtpCapabilities;
         else if (message.method === 'createWebRtcTransport') {
           const base = message.data.direction === 'recv' ? fixture.recvTransport : fixture.sendTransport;
@@ -526,10 +529,12 @@ describe('VoiceConnection sending', () => {
       assert.equal(connection.paused, false);
       assert.equal(connection.pause(), true);
       assert.equal(connection.paused, true);
-      await sleep(50);
+      await sleep(250);
       const atPause = track.sent.length;
+      const tailLevels = track.sent.slice(-5).map(b => parseRtp(b).extensions.get(6)[0]);
+      assert.deepEqual(tailLevels, [127, 127, 127, 127, 127], 'silence tail after the pause');
       await sleep(300);
-      assert.equal(track.sent.length, atPause, 'no packets while paused');
+      assert.equal(track.sent.length, atPause, 'no packets after the tail while paused');
       assert.equal(connection.stats().paused, true);
       assert.equal(connection.unpause(), true);
       await sleep(200);
@@ -538,7 +543,8 @@ describe('VoiceConnection sending', () => {
       assert.ok(tsGap > 960 * 10, `timestamp jumps over the pause, gap ${tsGap}`);
       assert.equal(parseRtp(track.sent[atPause]).sequence, (parseRtp(track.sent[atPause - 1]).sequence + 1) & 0xffff);
       connection.stop();
-      assert.equal(Pacer.shared.size, 0);
+      await sleep(250);
+      assert.equal(Pacer.shared.size, 0, 'pacer is free once the tail has gone out');
       connection.destroy();
     }));
 
@@ -546,11 +552,11 @@ describe('VoiceConnection sending', () => {
     withServers(['A'], async A => {
       const { connection } = await ready(A);
       connection.play(opusStream(5), { inputType: 'opus' });
-      await sleep(250);
+      await sleep(500);
       assert.deepEqual(connection.events.filter(e => e === 'playing' || e === 'idle'), ['playing', 'idle']);
       assert.equal(Pacer.shared.size, 0);
       assert.equal(connection.stats().playing, false);
-      assert.equal(connection.stats().packetsSent, 5);
+      assert.equal(connection.stats().packetsSent, 10, '5 frames + 5 silent tail packets');
       connection.destroy();
     }));
 
@@ -730,5 +736,157 @@ describe('VoiceConnection receiving', () => {
       connection.destroy();
       await sleep(20);
       assert.equal(ended, true);
+    }));
+});
+
+describe('VoiceConnection receiving: robustness', () => {
+  const uncaught = [];
+  const onUncaught = error => uncaught.push(error);
+
+  it('a participant who rejoins before the old stream is read does not crash the process', () =>
+    withServers(['A'], async A => {
+      process.on('uncaughtException', onUncaught);
+      try {
+        A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }];
+        const { connection } = await ready(A);
+        const stream = connection.receiver.subscribe('5');
+        await sleep(120);
+        const pc = recvPcs()[0];
+        pc.tracks.get('0').handlers.message(rtpFromPeer(5000, 1, 11));
+        A.notify(A.conns[0], 'producerClosed', { producerId: 'p1' });
+        await sleep(40);
+        assert.equal(connection.receiver._subscriptions.size, 0, 'finished streams are unlinked');
+        A.notify(A.conns[0], 'newProducer', { producerId: 'p1b', userId: '5', kind: 'audio' });
+        await sleep(100);
+        const track = [...connection.receiver.tracks.values()].find(t => t.producerId === 'p1b');
+        assert.ok(track);
+        pc.tracks.get('1').handlers.message(rtpFromPeer(5001, 2, 22));
+        await sleep(20);
+        assert.deepEqual(uncaught, []);
+        const chunks = [];
+        stream.on('data', c => chunks.push(c[1]));
+        await sleep(20);
+        assert.deepEqual(chunks, [11]);
+        connection.destroy();
+      } finally {
+        process.off('uncaughtException', onUncaught);
+      }
+    }));
+
+  it('subscribe() after destroy() returns an already closed stream', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      connection.destroy();
+      const stream = connection.receiver.subscribe('5');
+      let ended = false;
+      stream.on('end', () => (ended = true));
+      stream.resume();
+      await sleep(20);
+      assert.equal(ended, true);
+      assert.equal(connection.stats().receiving, false);
+    }));
+
+  it('a producer closed while consume is in flight emits no track and no error', () =>
+    withServers(['A'], async A => {
+      A.delays.consume = 60;
+      A.delays.resumeConsumer = 60;
+      const { connection } = await ready(A, { receive: true });
+      const errors = [];
+      const tracks = [];
+      connection.on('error', error => errors.push(error.message));
+      connection.on('track', track => tracks.push(track));
+      A.notify(A.conns[0], 'newProducer', { producerId: 'pX', userId: '8', kind: 'audio' });
+      await sleep(20);
+      A.notify(A.conns[0], 'producerClosed', { producerId: 'pX' });
+      await sleep(250);
+      assert.deepEqual(tracks, []);
+      assert.deepEqual(errors, []);
+      assert.equal(connection.receiver.tracks.size, 0);
+      // закрытие между consume и resumeConsumer, который к тому же падает
+      A.fail.resumeConsumer = true;
+      A.notify(A.conns[0], 'newProducer', { producerId: 'pY', userId: '8', kind: 'audio' });
+      await sleep(100);
+      A.notify(A.conns[0], 'producerClosed', { producerId: 'pY' });
+      await sleep(250);
+      assert.deepEqual(tracks, []);
+      assert.deepEqual(errors, []);
+      connection.destroy();
+    }));
+
+  it('a failed receive start is reported once, resets, and the next request retries', () =>
+    withServers(['A'], async A => {
+      A.existing = [{ producerId: 'p1', userId: '5', kind: 'audio' }];
+      const { connection } = await ready(A);
+      A.failRecv = true;
+      const errors = [];
+      connection.on('error', error => errors.push(error.message));
+      connection.receiver.subscribe('5');
+      await sleep(100);
+      assert.equal(errors.length, 1);
+      assert.equal(connection.stats().receiving, false);
+      A.failRecv = false;
+      connection.receiver.subscribe('5');
+      await sleep(200);
+      assert.equal(connection.stats().receiving, true);
+      assert.equal(connection.stats().consumers, 1);
+      assert.equal(errors.length, 1);
+      connection.destroy();
+    }));
+
+  it('a receive failure during start destroys the connection with one error event', () =>
+    withServers(['A'], async A => {
+      A.failRecv = true;
+      const made = makeConn({ receive: true });
+      const errors = [];
+      made.connection.on('error', error => errors.push(error.message));
+      made.methods.onVoiceServerUpdate({ token: 't1', endpoint: A.url });
+      await assert.rejects(made.connection.awaitReady(2000));
+      await sleep(50);
+      assert.equal(errors.length, 1);
+      assert.equal(made.connection.state, 'destroyed');
+    }));
+
+  it('closing a consumer renegotiates it as m=audio 0 and a closed-section limit rebuilds the recv side', () =>
+    withServers(['A'], async A => {
+      VoiceConnection.recvRebuildThreshold = 3;
+      try {
+        A.existing = [{ producerId: 'keep', userId: '9', kind: 'audio' }];
+        const { connection } = await ready(A, { receive: true });
+        const stream = connection.receiver.subscribe('9');
+        const kept = connection.receiver.tracks.get('keep');
+        assert.ok(kept);
+        const oldPc = recvPcs()[0];
+        const oldSsrc = kept.ssrc;
+        for (let i = 0; i < 3; i++) {
+          A.notify(A.conns[0], 'newProducer', { producerId: `tmp${i}`, userId: '7', kind: 'audio' });
+          await sleep(60);
+          A.notify(A.conns[0], 'producerClosed', { producerId: `tmp${i}` });
+          await sleep(60);
+        }
+        const lastOffer = oldPc.remoteDescriptions.at(-1).sdp;
+        assert.ok(/^m=audio 0 /m.test(lastOffer) && /^a=inactive/m.test(lastOffer), 'closed sections are m=audio 0 + a=inactive');
+        assert.equal(oldPc.closed, false);
+        assert.equal(connection._recv.rebuilds, 0);
+        A.notify(A.conns[0], 'newProducer', { producerId: 'tmp3', userId: '7', kind: 'audio' });
+        await sleep(60);
+        A.notify(A.conns[0], 'producerClosed', { producerId: 'tmp3' });
+        await sleep(400);
+        assert.equal(connection._recv.rebuilds, 1);
+        assert.equal(oldPc.closed, true);
+        assert.equal(A.requests.filter(r => r.method === 'createWebRtcTransport' && r.data.direction === 'recv').length, 2);
+        const freshPc = recvPcs().find(pc => !pc.closed);
+        assert.ok(freshPc && freshPc !== oldPc);
+        assert.equal((freshPc.remoteDescriptions.at(-1).sdp.match(/^m=audio /gm) ?? []).length, 1, 'only the active consumer is carried over');
+        assert.equal(connection.receiver.tracks.get('keep'), kept, 'the track object survives');
+        assert.equal(kept.readyState, 'live');
+        assert.notEqual(kept.ssrc, oldSsrc);
+        const [track] = [...freshPc.tracks.values()];
+        track.handlers.message(rtpFromPeer(kept.ssrc, 5, 55));
+        assert.equal(stream.read()[1], 55, 'the subscription keeps working');
+        assert.equal(connection.stats().consumers, 1);
+        connection.destroy();
+      } finally {
+        VoiceConnection.recvRebuildThreshold = originalRecvThreshold;
+      }
     }));
 });

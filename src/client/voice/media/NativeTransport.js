@@ -163,7 +163,11 @@ class NativeSendTransport extends NativePeer {
   }
 }
 
-/** Recv-транспорт: по m-секции на консьюмер, пересогласование при каждом новом. */
+/**
+ * Recv-транспорт: по m-секции на консьюмер, пересогласование при добавлении и закрытии.
+ * Закрытая секция остаётся в SDP как `m=audio 0` (порядок и mid не меняются); число закрытых
+ * секций растёт, поэтому выше порога RecvSession пересоздаёт транспорт целиком.
+ */
 class NativeRecvTransport extends NativePeer {
   /**
    * @param {Object} options
@@ -175,16 +179,16 @@ class NativeRecvTransport extends NativePeer {
     super(name);
     const { ndc } = ensureVoiceDeps();
     this.params = params;
-    this.consumers = [];
+    this.sections = []; // { consumer, closed }
     this._version = 1;
     this._connectedOnce = false;
     this._tracks = new Map(); // mid -> { track, session }: ссылки не дают сборщику мусора забрать обёртки
     this._answerWaiters = [];
     this._chain = Promise.resolve();
+    this._closeQueued = false;
     this.pc.onLocalDescription((sdp, type) => {
       if (String(type).toLowerCase() !== 'answer') return;
-      const waiter = this._answerWaiters.shift();
-      waiter?.(sdp);
+      this._answerWaiters.shift()?.resolve(sdp);
     });
     this.pc.onTrack(track => {
       const session = new ndc.RtcpReceivingSession();
@@ -197,45 +201,103 @@ class NativeRecvTransport extends NativePeer {
     });
   }
 
+  /** Число закрытых (m=audio 0) секций. */
+  get closedCount() {
+    let count = 0;
+    for (const section of this.sections) if (section.closed) count++;
+    return count;
+  }
+
   /**
-   * Добавить консьюмер: новое пересогласование с дополнительной m-секцией. Секции уже
-   * согласованных консьюмеров остаются в прежнем порядке. Возвращает управление, когда
-   * answer применён и (для первого консьюмера) транспорт соединён.
+   * Добавить консьюмер: новое пересогласование с дополнительной m-секцией. Возвращает управление,
+   * когда answer применён и (для первого консьюмера) транспорт соединён. Неудавшаяся секция
+   * помечается закрытой, а не вычёркивается: mid и порядок секций должны сохраняться.
    * @param {Object} consumer ответ consume
    * @param {(method: string, data: Object) => Promise<Object>} request
    */
   addConsumer(consumer, request) {
-    const task = this._chain.then(() => this._negotiate(consumer, request));
+    const section = { consumer, closed: false };
+    this.sections.push(section);
+    const task = this._chain.then(() => this._negotiate(request));
+    this._chain = task.catch(() => {});
+    return task.catch(error => {
+      section.closed = true;
+      throw error;
+    });
+  }
+
+  /**
+   * Закрыть секцию консьюмера (`m=audio 0`); близкие по времени закрытия сливаются в одно
+   * пересогласование. Сервер консьюмер не закрывает (closeConsumer нет).
+   * @param {string} consumerId
+   * @param {(method: string, data: Object) => Promise<Object>} request
+   * @returns {Promise<void>}
+   */
+  closeConsumer(consumerId, request) {
+    const section = this.sections.find(s => s.consumer.id === consumerId && !s.closed);
+    if (!section) return Promise.resolve();
+    section.closed = true;
+    if (this._closeQueued) return this._chain;
+    this._closeQueued = true;
+    const task = this._chain.then(() => {
+      this._closeQueued = false;
+      return this._negotiate(request);
+    });
     this._chain = task.catch(() => {});
     return task;
   }
 
-  async _negotiate(consumer, request) {
+  async _negotiate(request) {
     if (this.closed) throw new Error('voice transport closed');
-    this.consumers.push(consumer);
+    const waiter = {};
+    const answered = new Promise((resolve, reject) => {
+      waiter.resolve = sdp => {
+        clearTimeout(waiter.timer);
+        resolve(sdp);
+      };
+      waiter.reject = error => {
+        clearTimeout(waiter.timer);
+        reject(error);
+      };
+      waiter.timer = setTimeout(() => waiter.reject(new Error('voice negotiation timeout')), NEGOTIATION_TIMEOUT_MS);
+    });
+    this._answerWaiters.push(waiter);
     try {
-      const answered = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('voice negotiation timeout')), NEGOTIATION_TIMEOUT_MS);
-        this._answerWaiters.push(sdp => {
-          clearTimeout(timer);
-          resolve(sdp);
-        });
-      });
-      this.pc.setRemoteDescription(buildRecvOffer(this.params, this.consumers, this._version++), 'offer');
+      this.pc.setRemoteDescription(buildRecvOffer(this.params, this.sections, this._version++), 'offer');
       this.pc.setLocalDescription('answer');
       const answer = await answered;
       if (!this._connectedOnce) {
         this._connectedOnce = true;
-        await request('connectTransport', {
-          transportId: this.params.id,
-          dtlsParameters: { role: 'client', fingerprints: [fingerprintFromSdp(answer)] },
-        });
-        await this.waitConnected();
+        try {
+          await request('connectTransport', {
+            transportId: this.params.id,
+            dtlsParameters: { role: 'client', fingerprints: [fingerprintFromSdp(answer)] },
+          });
+          await this.waitConnected();
+        } catch (error) {
+          this._connectedOnce = false;
+          throw error;
+        }
       }
     } catch (error) {
-      this.consumers = this.consumers.filter(c => c !== consumer);
+      const index = this._answerWaiters.indexOf(waiter);
+      if (index !== -1) this._answerWaiters.splice(index, 1);
       throw error;
     }
+    this._releaseClosedTracks();
+  }
+
+  // Track и RtcpReceivingSession закрытых секций больше не нужны.
+  _releaseClosedTracks() {
+    for (const section of this.sections) {
+      if (section.closed) this._tracks.delete(section.consumer.rtpParameters.mid);
+    }
+  }
+
+  close() {
+    if (this.closed) return;
+    for (const waiter of this._answerWaiters.splice(0)) waiter.reject(new Error('voice transport closed'));
+    super.close();
   }
 }
 

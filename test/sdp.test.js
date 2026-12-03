@@ -52,8 +52,14 @@ for (const sfu of ['node', 'rust']) {
         producerId: 'producer-2',
         rtpParameters: { ...first.rtpParameters, mid: '1', encodings: [{ ssrc: 4242 }], rtcp: { cname: 'other', reducedSize: true } },
       };
-      const one = buildRecvOffer(fixture.recvTransport, [first], 1);
-      const two = buildRecvOffer(fixture.recvTransport, [first, second], 2);
+      const section = consumer => ({ consumer, closed: false });
+      const one = buildRecvOffer(fixture.recvTransport, [section(first)], 1);
+      const two = buildRecvOffer(fixture.recvTransport, [section(first), section(second)], 2);
+      const closed = buildRecvOffer(fixture.recvTransport, [{ consumer: first, closed: true }, section(second)], 3);
+      assert.match(closed, /a=group:BUNDLE 1\r\n/);
+      assert.match(closed, /m=audio 0 UDP\/TLS\/RTP\/SAVPF \d+\r\nc=IN IP4 0\.0\.0\.0\r\na=rtpmap:\d+ opus\/48000\/2\r\na=inactive\r\na=mid:0\r\n/);
+      assert.equal((closed.match(/^m=audio /gm) ?? []).length, 2);
+      assert.doesNotMatch(buildRecvOffer(fixture.recvTransport, [{ consumer: first, closed: true }], 4), /BUNDLE/);
       snapshot(`sdp-${sfu}-recv-offer.txt`, two);
       assert.match(one, /a=group:BUNDLE 0\r\n/);
       assert.match(two, /a=group:BUNDLE 0 1\r\n/);

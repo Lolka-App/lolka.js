@@ -249,6 +249,7 @@ import {
   expectNotType,
   expectType,
 } from 'tsd';
+import type { Readable } from 'node:stream';
 import type { ContextMenuCommandBuilder, SlashCommandBuilder } from '@discordjs/builders';
 import { ReadonlyCollection } from '@discordjs/collection';
 
@@ -3072,7 +3073,8 @@ await guildScheduledEventManager.edit(snowflake, { recurrenceRule: null });
 declare const voiceConnection: VoiceConnection;
 {
   expectType<VoiceReceiver>(voiceConnection.receiver);
-  expectType<NodeJS.ReadableStream>(voiceConnection.receiver.subscribe('1'));
+  expectAssignable<Readable>(voiceConnection.receiver.subscribe('1'));
+  expectType<number>(voiceConnection.receiver.subscribe('1').dropped);
   expectType<boolean>(voiceConnection.paused);
   expectType<boolean>(voiceConnection.pause());
   expectType<boolean>(voiceConnection.resume());
