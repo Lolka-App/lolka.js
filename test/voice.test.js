@@ -560,6 +560,22 @@ describe('VoiceConnection sending', () => {
       connection.destroy();
     }));
 
+  it('a source error is reported as error and followed by idle (as in 0.4.4)', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      const log = [];
+      connection.on('error', error => log.push(`error:${error.message}`));
+      connection.on('idle', () => log.push('idle'));
+      const stream = opusStream(1000);
+      connection.play(stream, { inputType: 'opus' });
+      await sleep(80);
+      stream.emit('error', new Error('boom'));
+      await sleep(60);
+      assert.deepEqual(log, ['error:boom', 'idle']);
+      assert.equal(connection._playback, null);
+      connection.destroy();
+    }));
+
   it('exposes stats counters', () =>
     withServers(['A'], async A => {
       const { connection } = await ready(A);
