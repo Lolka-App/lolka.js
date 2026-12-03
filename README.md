@@ -14,7 +14,7 @@ CDN asset URLs. See [`NOTICE`](https://github.com/Lolka-App/lolka.js/blob/main/N
 npm install lolka.js
 ```
 
-**Node.js 18 or newer is required.**
+**Node.js 18.20 or newer is required.**
 
 ## Quick Example
 
