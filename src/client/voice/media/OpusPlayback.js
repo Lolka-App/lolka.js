@@ -10,6 +10,8 @@
 
 const EventEmitter = require('node:events');
 const { createReadStream } = require('node:fs');
+const os = require('node:os');
+const { debuglog } = require('node:util');
 const { ensureVoiceDeps } = require('./deps');
 const { toFrames } = require('./opus');
 
@@ -17,7 +19,22 @@ const BUFFER_HIGH = 50; // 1 с: при полном буфере поток с�
 const BUFFER_LOW = 25;
 const START_FRAMES = 5; // 100 мс вместо фиксированных 400 мс
 
+const debug = debuglog('lolkajs-voice');
+
+// ffmpeg ниже приоритета бота: при нехватке ядер он не отнимает время у отправки пакетов
+const FFMPEG_NICE = 10;
+
 const INPUT_TYPES = ['arbitrary', 'ogg/opus', 'webm/opus', 'opus'];
+
+function lowerPriority(child) {
+  const pid = child && child.pid;
+  if (!pid) return;
+  try {
+    os.setPriority(pid, FFMPEG_NICE);
+  } catch (error) {
+    debug('ffmpeg priority not lowered: %s', error.message);
+  }
+}
 
 function ffmpegArgs(input, bitrate) {
   return [
@@ -52,6 +69,7 @@ function createSource(input, inputType, bitrate) {
     let head;
     if (inputType === 'arbitrary') {
       head = new prism.FFmpeg({ args: ffmpegArgs(input, bitrate) });
+      lowerPriority(head.process);
       owned.push(head);
       if (!isPath) {
         input.pipe(head);

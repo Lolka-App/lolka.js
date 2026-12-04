@@ -105,6 +105,10 @@ The library keeps counters of what it sent: `connection.stats()` returns `packet
 `transportState`, `receiving` and `consumers`. All connections of a process share one 20 ms pacer; if your
 code blocks the event loop for long, expect `lateTicks`/`bursts` to grow and audio to stutter on the listener side.
 
+ffmpeg is started with a lowered priority so it does not get in the way of sending. Plan for roughly one CPU core
+per 50 voice channels when you re-encode (even more under a hard CPU limit such as a container or Kubernetes limit);
+ready Opus (`'ogg/opus'`, `'webm/opus'`, `'opus'`) hardly loads the CPU.
+
 ### Receiving audio
 
 Receiving is off until you ask for it: the bot does not create a receive transport and does not consume anybody's

@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createReadStream } = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { describe, it } = require('node:test');
@@ -300,5 +301,22 @@ describe('Sender + OpusPlayback', () => {
     assert.ok(voiced.length >= 95 && voiced.length <= 110, `packets ${voiced.length}`);
     assert.deepEqual(sender.events, ['idle']);
     assert.ok(voiced.every(p => opusPacketInfo(p.payload).frameSamples === 960));
+  });
+
+  it('lowers ffmpeg priority and survives a setPriority failure', { skip: !hasFfmpeg }, async t => {
+    const calls = [];
+    const real = os.setPriority;
+    t.after(() => { os.setPriority = real; });
+    os.setPriority = (pid, nice) => { calls.push([pid, nice]); };
+    const a = new OpusPlayback(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
+    a.on('error', () => {});
+    assert.equal(calls.length, 1);
+    assert.ok(Number.isInteger(calls[0][0]) && calls[0][0] > 0);
+    assert.equal(calls[0][1], 10);
+    a.destroy();
+    os.setPriority = () => { throw new Error('EPERM'); };
+    const b = new OpusPlayback(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
+    b.on('error', () => {});
+    b.destroy();
   });
 });
