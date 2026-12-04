@@ -313,10 +313,10 @@ describe('Sender + OpusPlayback', () => {
     assert.equal(calls.length, 1);
     assert.ok(Number.isInteger(calls[0][0]) && calls[0][0] > 0);
     assert.equal(calls[0][1], 10);
-    a.destroy();
+    a.stop();
     os.setPriority = () => { throw new Error('EPERM'); };
     const b = new OpusPlayback(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
     b.on('error', () => {});
-    b.destroy();
+    b.stop();
   });
 });
