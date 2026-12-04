@@ -9,7 +9,7 @@
 //
 
 const EventEmitter = require('node:events');
-const { createReadStream } = require('node:fs');
+const { createReadStream, readdirSync } = require('node:fs');
 const os = require('node:os');
 const { debuglog } = require('node:util');
 const { ensureVoiceDeps } = require('./deps');
@@ -29,10 +29,28 @@ const INPUT_TYPES = ['arbitrary', 'ogg/opus', 'webm/opus', 'opus'];
 function lowerPriority(child) {
   const pid = child && child.pid;
   if (!pid) return;
+  let nice;
   try {
-    os.setPriority(pid, FFMPEG_NICE);
+    nice = Math.min(19, os.getPriority() + FFMPEG_NICE);
+    os.setPriority(pid, nice);
   } catch (error) {
     debug('ffmpeg priority not lowered: %s', error.message);
+    return;
+  }
+  if (process.platform !== 'linux') return;
+  // на Linux nice поштоковый: потоки, которые ffmpeg уже успел создать, остаются со старым значением
+  let tids;
+  try {
+    tids = readdirSync(`/proc/${pid}/task`);
+  } catch {
+    return;
+  }
+  for (const tid of tids) {
+    try {
+      os.setPriority(Number(tid), nice);
+    } catch {
+      // поток мог завершиться
+    }
   }
 }
 

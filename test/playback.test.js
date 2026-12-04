@@ -310,9 +310,10 @@ describe('Sender + OpusPlayback', () => {
     os.setPriority = (pid, nice) => { calls.push([pid, nice]); };
     const a = new OpusPlayback(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
     a.on('error', () => {});
-    assert.equal(calls.length, 1);
+    assert.ok(calls.length >= 1);
+    if (process.platform !== 'linux') assert.equal(calls.length, 1);
     assert.ok(Number.isInteger(calls[0][0]) && calls[0][0] > 0);
-    assert.equal(calls[0][1], 10);
+    assert.ok(calls.every(([, nice]) => nice === Math.min(19, os.getPriority() + 10)));
     a.stop();
     os.setPriority = () => { throw new Error('EPERM'); };
     const b = new OpusPlayback(FIXTURE, { inputType: 'arbitrary', bitrate: 64 });
