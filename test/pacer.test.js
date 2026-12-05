@@ -190,4 +190,41 @@ describe('Pacer', () => {
     clock.advance(14); // 1040 – следующий тик на исходной сетке
     assert.equal(late.calls.length, 2, 'the schedule was not restarted from the late wake-up');
   });
+
+  it('calls afterTick of the producers after the senders, also for a producer that left during the tick', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const order = [];
+    const producer = {
+      onTick() {
+        order.push('producer');
+        pacer.removeProducer(producer);
+      },
+      afterTick() { order.push('after'); },
+    };
+    pacer.addProducer(producer);
+    pacer.add({ onTick() { order.push('sender'); } });
+    clock.advance(20);
+    assert.deepEqual(order, ['producer', 'sender', 'after']);
+    clock.advance(20);
+    assert.deepEqual(order, ['producer', 'sender', 'after', 'sender']);
+  });
+
+  it('a throwing afterTick does not stop the schedule and is rethrown outside of the tick', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const sender = createSender();
+    const failures = [];
+    const original = process.nextTick;
+    process.nextTick = fn => failures.push(fn);
+    try {
+      pacer.addProducer({ onTick() {}, afterTick() { throw new Error('after'); } });
+      pacer.add(sender);
+      clock.advance(60);
+    } finally {
+      process.nextTick = original;
+    }
+    assert.equal(sender.calls.length, 3);
+    assert.equal(failures.length, 3);
+  });
 });

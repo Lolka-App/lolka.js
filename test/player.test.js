@@ -7,6 +7,7 @@ const { Readable } = require('node:stream');
 const { describe, it } = require('node:test');
 const { createAudioPlayer, AudioPlayerStatus, NoSubscriberBehavior } = require('../src/client/voice/AudioPlayer');
 const { createAudioResource, StreamType } = require('../src/client/voice/AudioResource');
+const { OpusPlayback } = require('../src/client/voice/media/OpusPlayback');
 const { Pacer } = require('../src/client/voice/media/Pacer');
 const { Sender } = require('../src/client/voice/media/Sender');
 const { createClock, createSink, run, sleep } = require('./helpers');
@@ -783,6 +784,58 @@ describe('AudioPlayer robustness', () => {
     assert.ok(order.indexOf('idle') > order.indexOf('send'));
     assert.equal(order.filter(entry => entry === 'idle').length, 1);
     assert.ok(lastSend >= 0);
+  });
+
+  it('events from a tick are delivered in the same pacer callback: after clock.advance() the idle handler has run and play(next) is not replaced', async () => {
+    const r = rig();
+    addRoom(r);
+    let idleCount = 0;
+    const next = resourceOf(100);
+    r.player.on(AudioPlayerStatus.Idle, () => idleCount++);
+    await start(r, 10);
+    for (let i = 0; i < 30; i++) {
+      r.clock.advance(20);
+      if (r.player.state.status === AudioPlayerStatus.Idle) assert.equal(idleCount, 1, 'the handler already ran');
+    }
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+    assert.equal(idleCount, 1);
+    r.player.play(next);
+    await settle();
+    await run(r.clock, 200);
+    assert.equal(r.player.state.resource, next, 'a stale idle handler did not replace the track');
+    assert.equal(idleCount, 1);
+    r.player.stop();
+  });
+
+  it('a handler that stops the player on the autopause exit still lets the tick packets reach the rooms', async () => {
+    const r = rig();
+    await start(r);
+    await run(r.clock, 100);
+    assert.equal(r.player.state.status, AudioPlayerStatus.AutoPaused);
+    r.player.on(AudioPlayerStatus.Playing, () => r.player.stop());
+    const room = addRoom(r);
+    r.clock.advance(60);
+    assert.ok(room.sink.sent.length >= 1, 'the frame published in the tick was sent before the handler ran');
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+  });
+
+  it('after an ffmpeg failure the ready frames are played out, then the error arrives (not a truncated silent end)', async () => {
+    const playback = new OpusPlayback(source(20), { inputType: 'opus' });
+    playback._source.afterExit = callback => setImmediate(() => callback(new Error('ffmpeg exited with code 1')));
+    const errors = [];
+    playback.on('error', error => errors.push(error.message));
+    await sleep(40);
+    assert.deepEqual(errors, [], 'no error while frames are queued');
+    assert.equal(playback.ended, false);
+    let taken = 0;
+    while (playback.take()) taken++;
+    assert.equal(taken, 20);
+    assert.deepEqual(errors, []);
+    await new Promise(resolve => process.nextTick(resolve));
+    await sleep(5);
+    assert.deepEqual(errors, ['ffmpeg exited with code 1']);
+    assert.equal(playback.ended, false);
+    assert.equal(playback.finished, true);
   });
 
   it('a tick error reports AudioPlayerError with the last real resource and idles the player', async () => {

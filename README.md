@@ -93,7 +93,7 @@ idle, or during longer silence inside a stream there are no packets and the spea
 | option | description |
 | --- | --- |
 | `inputType` | `'arbitrary'` (default): a path or a Readable in any format, encoded by ffmpeg to stereo Opus (20 ms frames, `bitrate` kbit/s, FEC) and streamed. `'raw'`: a Readable with headerless s16le PCM (48 kHz, stereo), encoded by ffmpeg. `'ogg/opus'` / `'webm/opus'`: a path or a Readable with Ogg/Opus or WebM/Opus, sent **without ffmpeg and without re-encoding**. `'opus'`: an object-mode Readable of ready Opus packets |
-| `bitrate` | Encoder bitrate in kbit/s for `'arbitrary'`, default `128` |
+| `bitrate` | Encoder bitrate in kbit/s for `'arbitrary'` and `'raw'`, default `128` |
 
 Opus packets are never decoded or re-encoded by the library. Packets that carry several 20 ms frames are split
 into single 20 ms packets; other durations (10 ms, 40 ms and 60 ms SILK) are sent as they are and paced by their
@@ -145,9 +145,14 @@ async function joinAndListen(channel) {
 	return connection.subscribe(player); // PlayerSubscription
 }
 
-// later: only this channel goes quiet, the others keep playing
-const subscription = await joinAndListen(channel);
-subscription.unsubscribe();
+const subscriptions = new Map();
+client.on('messageCreate', async (message) => {
+	const channel = message.member?.voice?.channel;
+	if (!channel) return;
+	if (message.content === '!radio') subscriptions.set(channel.id, await joinAndListen(channel));
+	// only this channel goes quiet, the others keep playing
+	if (message.content === '!quiet') subscriptions.get(channel.id)?.unsubscribe();
+});
 ```
 
 - **One source, many channels.** `player.play()`, `pause()`, `unpause()` and `stop()` act on all subscribed channels at
@@ -189,14 +194,14 @@ these differences:
   in ffmpeg (for example `-af volume=0.5` when you start ffmpeg yourself). `StreamType.Raw` (headerless s16le PCM, 48 kHz,
   stereo) works: ffmpeg encodes it to Opus once for all channels. A prism-media `Decoder` or `VolumeTransformer` passed
   without `inputType` is treated as raw PCM. `resource.volume` and `resource.encoder` are always `undefined`.
-- **A string path is always read by ffmpeg** (as in `@discordjs/voice`), also with `inputType: 'opus'` or `'raw'`.
+- **A string is a path.** Without `inputType`, or with `'opus'` or `'raw'`, ffmpeg reads it (as in `@discordjs/voice`); with
+  `'ogg/opus'` or `'webm/opus'` it is read without ffmpeg.
 - **If ffmpeg dies** (a missing file, a broken stream, the process was killed) the player emits `'error'` with the reason
   and goes `idle`; it does not look like a normal end of the track.
 - **A missed frame is a gap, not a frame of silence.** When the source is late the channel simply sends nothing for that
   moment. `maxMissedFrames` counts them as in `@discordjs/voice`.
 - **The silence tail is always five packets and belongs to each channel.** `player.pause(interpolateSilence)`,
   `player.stop(force)` and `silencePaddingFrames` are accepted for compatibility; `stop()` always goes to `idle` at once.
-- **A string with `inputType: 'ogg/opus'` or `'webm/opus'`** is read as a path without ffmpeg.
 - **Extensions:** `createAudioResource(input, { bitrate })` for `'arbitrary'` and `'raw'`, `player.stats()`, `connection.pause()` /
   `connection.resume()` for a subscribed connection.
 
@@ -286,6 +291,7 @@ a participant started or stopped talking.
   Opus inputs) instead of being fed to libwebrtc as PCM. After a short silence tail (five packets) the bot sends nothing while paused, idle and in silence.
 - New: `pause()`, `resume()`, `unpause()`, `paused`, `receiver`, `stats()`, `joinVoiceChannel({ receive })`, the `'speaking'` event.
 - New: `createAudioPlayer`, `createAudioResource` and `connection.subscribe(player)` – one track in many channels, read and encoded once (see "Playing one track in many channels").
+- If ffmpeg cannot read the input (a missing file, a broken stream), `play()` reports `'error'` (when there is a listener) and `'idle'`.
 - Everything else (`joinVoiceChannel`, `awaitReady`, `rejoin`, `stop`, `destroy`, `kickGraceMs` and the
   `ready` / `playing` / `idle` / `destroyed` / `error` events) is unchanged.
 

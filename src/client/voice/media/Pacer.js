@@ -9,7 +9,8 @@
 //
 // Вторая стадия — производители (плееры): у них тот же интерфейс, но в каждом тике они вызываются
 // раньше отправителей, поэтому отправитель в тике N видит кадры, опубликованные в тике N.
-// Таймер живёт, пока непусто хотя бы одно из множеств.
+// Таймер живёт, пока непусто хотя бы одно из множеств. После стадии отправителей у производителей
+// тика вызывается `afterTick()` (снимок до тика, включая вышедших из пейсера во время тика).
 
 const TICK_MS = 20;
 
@@ -99,9 +100,20 @@ class Pacer {
     const ticks = dueTick - this._tick;
     this._tick = dueTick;
     this._firing = true;
+    const producers = [...this._producers];
     try {
       this._dispatch(this._producers, ticks, lateMs);
       this._dispatch(this._senders, ticks, lateMs);
+      // события производителей – после отправителей, в этом же колбэке таймера
+      for (const producer of producers) {
+        try {
+          producer.afterTick?.();
+        } catch (failure) {
+          process.nextTick(() => {
+            throw failure;
+          });
+        }
+      }
     } finally {
       this._firing = false;
     }

@@ -189,6 +189,8 @@ class OpusPlayback extends EventEmitter {
     this._started = false;
     this._finished = false;
     this._endPending = false;
+    this._deferredError = null;
+    this._failScheduled = false;
     this._sinkPaused = false;
 
     this._source = createSource(input, inputType, bitrate);
@@ -227,6 +229,11 @@ class OpusPlayback extends EventEmitter {
   /** Следующий кадр или null (буфер пуст). При `ended && take() === null` источник доигран. */
   take() {
     const frame = this._frames.shift() ?? null;
+    if (!frame && this._deferredError && !this._failScheduled) {
+      // кадры доиграны, ffmpeg упал: ошибка вместо тихого конца (не изнутри тика)
+      this._failScheduled = true;
+      process.nextTick(() => this._fail(this._deferredError));
+    }
     if (this._sinkPaused && this._frames.length <= BUFFER_LOW) {
       this._sinkPaused = false;
       this._stream.resume();
@@ -271,7 +278,9 @@ class OpusPlayback extends EventEmitter {
     this._source.afterExit(error => {
       if (this._finished) return;
       if (error) {
-        this._fail(error);
+        // сначала доигрываем уже готовые кадры, ошибка уйдёт, когда очередь опустеет
+        if (this._frames.length === 0) this._fail(error);
+        else this._deferredError = error;
         return;
       }
       this._ended = true;

@@ -408,9 +408,10 @@ class VoiceConnection extends EventEmitter {
    * (для `'arbitrary'` ffmpeg один раз кодирует вход в Opus).
    * @param {string|import('node:stream').Readable} input Путь к файлу или Readable-поток.
    * @param {Object} [options]
-   * @param {'arbitrary'|'ogg/opus'|'webm/opus'|'opus'} [options.inputType='arbitrary'] Формат входа:
-   * любой через ffmpeg, Ogg/Opus или WebM/Opus без ffmpeg, объектный поток готовых Opus-пакетов.
-   * @param {number} [options.bitrate=128] Битрейт кодирования в кбит/с (только для `'arbitrary'`).
+   * @param {'arbitrary'|'raw'|'ogg/opus'|'webm/opus'|'opus'} [options.inputType='arbitrary'] Формат входа:
+   * любой через ffmpeg, PCM s16le 48 кГц стерео без заголовка через ffmpeg, Ogg/Opus или WebM/Opus без ffmpeg,
+   * объектный поток готовых Opus-пакетов.
+   * @param {number} [options.bitrate=128] Битрейт кодирования в кбит/с (только для `'arbitrary'` и `'raw'`).
    */
   play(input, { inputType, bitrate } = {}) {
     if (!this._canPlay || this._destroyed) throw new Error('voice connection is not ready');
@@ -422,7 +423,7 @@ class VoiceConnection extends EventEmitter {
       this._sender.detach();
       // как в 0.4.4: после ошибки источника соединение сообщает 'idle'
       setImmediate(() => this.emit('idle'));
-      this.emit('error', error);
+      if (this.listenerCount('error') > 0) this.emit('error', error);
     });
     this._playback = playback;
     this._sender.attach(playback);

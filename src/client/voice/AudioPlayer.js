@@ -112,7 +112,7 @@ class AudioPlayer extends EventEmitter {
     this._pacer = options.pacer ?? Pacer.shared;
     this._now = options.now ?? (() => performance.now());
     this._ring = new FrameRing();
-    this._lastResource = null;
+    this._events = []; // события смены состояния из тика: уходят в `afterTick`, после отправителей
     this._active = false;
     this._inactiveAt = null;
     this._due = 0;
@@ -155,9 +155,11 @@ class AudioPlayer extends EventEmitter {
     return true;
   }
 
-  // `deferEvents`: состояние меняется сразу, а события уходят в setImmediate – обработчик (например,
-  // синхронный запуск ffmpeg на `idle`) не задерживает остальные участники тика пейсера.
-  _setState(newState, deferEvents = false) {
+  // `inTick`: состояние меняется сразу, а события копятся и уходят из `afterTick` в конце того же тика
+  // пейсера, после отправителей: обработчик (например, синхронный запуск ffmpeg на `idle`) не задерживает
+  // пакеты тика, и между сменой состояния и событием не вклинивается чужой код. Синхронная смена
+  // состояния вне тика сначала отдаёт накопленные события, чтобы порядок не нарушился.
+  _setState(newState, inTick = false) {
     const oldState = this._state;
     const newResource = newState.resource;
     if (oldState.status !== AudioPlayerStatus.Idle && oldState.resource !== newResource) this._release(oldState.resource);
@@ -166,7 +168,6 @@ class AudioPlayer extends EventEmitter {
       oldState.status !== AudioPlayerStatus.Idle &&
       newState.status === AudioPlayerStatus.Playing &&
       oldState.resource !== newResource;
-    if (newResource) this._lastResource = newResource;
     this._state = newState;
     this._syncPacer();
     this._notifyTaps();
@@ -175,8 +176,30 @@ class AudioPlayer extends EventEmitter {
       if (oldState.status !== newState.status || didChangeResources) this.emit(newState.status, oldState, newState);
       this.debug?.(`state change:\nfrom ${stringifyState(oldState)}\nto ${stringifyState(newState)}`);
     };
-    if (deferEvents) setImmediate(emit);
-    else emit();
+    if (inTick) {
+      this._events.push(emit);
+    } else {
+      this._flushEvents();
+      emit();
+    }
+  }
+
+  /** Производитель тика пейсера: отдать события, накопленные в `onTick`. */
+  afterTick() {
+    this._flushEvents();
+  }
+
+  _flushEvents() {
+    while (this._events.length > 0) {
+      const emit = this._events.shift();
+      try {
+        emit();
+      } catch (error) {
+        process.nextTick(() => {
+          throw error;
+        });
+      }
+    }
   }
 
   _release(resource) {
@@ -316,8 +339,8 @@ class AudioPlayer extends EventEmitter {
   }
 
   onError(error) {
-    const resource = this._lastResource;
-    if (this._state.status !== AudioPlayerStatus.Idle) this._setState({ status: AudioPlayerStatus.Idle });
+    const resource = this._state.resource;
+    if (this._state.status !== AudioPlayerStatus.Idle) this._setState({ status: AudioPlayerStatus.Idle }, true);
     process.nextTick(() => {
       if (this.listenerCount('error') > 0) this.emit('error', resource ? new AudioPlayerError(error, resource) : error);
       else throw error;
