@@ -11,6 +11,7 @@
 //   await conn.awaitReady();
 //   conn.play('song.mp3');                       // путь к файлу или Readable-поток
 //   conn.pause(); conn.resume();                 // после короткого хвоста тишины пакетов нет
+//   conn.subscribe(player);                      // один трек из createAudioPlayer() во многих каналах
 //   conn.on('track', (track, userId) => {});     // приём чужого звука (RemoteAudioTrack), включает приём
 //   conn.receiver.subscribe(userId);             // Readable с Opus-пакетами участника, включает приём
 //   conn.destroy();
@@ -67,7 +68,11 @@ class VoiceConnection extends EventEmitter {
     this._canPlay = false;
     this._sender = new Sender(); // часы и отправка в пейсере; переживает play() и переезд
     this._playback = null; // текущий источник; к отправителю при переезде подключается новый sink
+    this._subscription = null; // подписка на плеер (PlayerSubscription), вместо собственного источника
     this._startPending = 0;
+    this._sender.on('failure', error => {
+      if (this.listenerCount('error') > 0) this.emit('error', error);
+    });
     this._sender.on('idle', playback => {
       if (this._playback !== playback) return;
       this._playback = null;
@@ -424,14 +429,55 @@ class VoiceConnection extends EventEmitter {
     this.emit('playing');
   }
 
-  /** Остановить текущее воспроизведение. */
+  /**
+   * Остановить текущее воспроизведение и снять подписку на плеер.
+   * Хвост тишины уходит как при паузе; события `'idle'` нет.
+   */
   stop() {
+    this._subscription?.unsubscribe();
     this._sender.detach();
     this._playback = null;
   }
 
   /**
-   * Поставить воспроизведение на паузу: в эфир не уходит ни одного пакета.
+   * Подписаться на плеер (`createAudioPlayer()`): канал играет то, что играет плеер, с текущего места.
+   * Один плеер можно подписать на сколько угодно соединений, у соединения подписка одна: новая снимает
+   * прежнюю. Собственное проигрывание (`play()`) останавливается без события `'idle'`.
+   * @param {import('./AudioPlayer').AudioPlayer} player
+   * @returns {import('./AudioPlayer').PlayerSubscription|undefined} `undefined` у уничтоженного соединения
+   */
+  subscribe(player) {
+    if (this._destroyed) return undefined;
+    const existing = this._subscription;
+    if (existing && existing.player === player) return existing;
+    existing?.unsubscribe();
+    this._sender.detach();
+    this._playback = null;
+    const subscription = player._subscribe(this);
+    this._subscription = subscription;
+    this._sender.attachTap(subscription.tap);
+    return subscription;
+  }
+
+  /**
+   * Текущая подписка на плеер. Состояние соединения (`state`) здесь строка, поэтому подписка лежит
+   * отдельно, а не в `state.subscription`, как в @discordjs/voice.
+   * @type {import('./AudioPlayer').PlayerSubscription|undefined}
+   */
+  get subscription() {
+    return this._subscription ?? undefined;
+  }
+
+  /** @internal Вызывает `PlayerSubscription#unsubscribe()`. */
+  _onSubscriptionRemoved(subscription) {
+    if (this._subscription !== subscription) return;
+    this._subscription = null;
+    this._sender.detachTap();
+  }
+
+  /**
+   * Поставить воспроизведение на паузу: в эфир не уходит ни одного пакета. При подписке на плеер
+   * пауза касается только этого соединения.
    * @returns {boolean} Изменилось ли состояние
    */
   pause() {
@@ -439,7 +485,7 @@ class VoiceConnection extends EventEmitter {
   }
 
   /**
-   * Продолжить воспроизведение с того же места.
+   * Продолжить воспроизведение с того же места (при подписке на плеер – с текущего места плеера).
    * @returns {boolean} Изменилось ли состояние
    */
   resume() {
@@ -458,7 +504,8 @@ class VoiceConnection extends EventEmitter {
 
   /**
    * Счётчики отправки и состояние: packetsSent, bytesSent, underruns, lateTicks, bursts, resyncs,
-   * silentSkipped, drops, а также playing, paused, queuedFrames, transportState, receiving, consumers.
+   * silentSkipped, drops, skipped (кадры плеера, пропущенные из-за отставания), а также playing, paused,
+   * subscribed, queuedFrames, transportState, receiving, consumers.
    * @returns {Object}
    */
   stats() {
@@ -467,6 +514,7 @@ class VoiceConnection extends EventEmitter {
       state: this.state,
       playing: Boolean(playback && !playback.finished),
       paused: this.paused,
+      subscribed: Boolean(this._subscription),
       queuedFrames: playback?.queued ?? 0,
       transportState: this._sendTransport?.state ?? null,
       receiving: Boolean(this._recv),

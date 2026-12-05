@@ -18,6 +18,15 @@ exports.joinVoiceChannel = require('./client/voice/VoiceConnection').joinVoiceCh
 exports.VoiceConnection = require('./client/voice/VoiceConnection').VoiceConnection;
 exports.VoiceReceiver = require('./client/voice/media/Receiver').Receiver;
 exports.RemoteAudioTrack = require('./client/voice/media/Receiver').RemoteAudioTrack;
+exports.createAudioPlayer = require('./client/voice/AudioPlayer').createAudioPlayer;
+exports.AudioPlayer = require('./client/voice/AudioPlayer').AudioPlayer;
+exports.AudioPlayerError = require('./client/voice/AudioPlayer').AudioPlayerError;
+exports.AudioPlayerStatus = require('./client/voice/AudioPlayer').AudioPlayerStatus;
+exports.NoSubscriberBehavior = require('./client/voice/AudioPlayer').NoSubscriberBehavior;
+exports.PlayerSubscription = require('./client/voice/AudioPlayer').PlayerSubscription;
+exports.createAudioResource = require('./client/voice/AudioResource').createAudioResource;
+exports.AudioResource = require('./client/voice/AudioResource').AudioResource;
+exports.StreamType = require('./client/voice/AudioResource').StreamType;
 
 // Errors
 exports.DiscordjsError = require('./errors/DJSError').DiscordjsError;

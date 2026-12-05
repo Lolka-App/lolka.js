@@ -191,6 +191,11 @@ class OpusPlayback extends EventEmitter {
     return this._finished;
   }
 
+  /** Поток Opus-пакетов, из которого читает источник. */
+  get stream() {
+    return this._stream;
+  }
+
   get queued() {
     return this._frames.length;
   }

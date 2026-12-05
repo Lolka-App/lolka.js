@@ -156,6 +156,8 @@ Module._load = function load(request, ...rest) {
 
 const { VoiceConnection, joinVoiceChannel } = require('../src/client/voice/VoiceConnection');
 const { Pacer } = require('../src/client/voice/media/Pacer');
+const { createAudioPlayer } = require('../src/client/voice/AudioPlayer');
+const { createAudioResource } = require('../src/client/voice/AudioResource');
 
 VoiceConnection.kickGraceMs = 50;
 const originalRecvThreshold = VoiceConnection.recvRebuildThreshold;
@@ -963,4 +965,201 @@ describe('VoiceConnection receiving: robustness', () => {
         process.off('unhandledRejection', onUnhandled);
       }
     }));
+});
+
+describe('VoiceConnection broadcast', () => {
+  const noSubscriberPlay = { behaviors: { noSubscriber: 'play' } };
+  const newResource = (count = 3000, options) => createAudioResource(opusStream(count, options), { inputType: 'opus' });
+  const parsed = pc => pc.sendTrack.sent.map(b => parseRtp(b));
+  const voicedOf = pc => parsed(pc).filter(p => p.extensions.get(6)[0] !== 127);
+  const players = [];
+  const makePlayer = options => {
+    const player = createAudioPlayer(options);
+    player.on('error', () => {});
+    players.push(player);
+    return player;
+  };
+  const cleanup = () => {
+    for (const player of players.splice(0)) player.stop();
+  };
+
+  it('two connections on one player: the same payloads, different SSRC, independent seq', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      const player = makePlayer();
+      const a = await ready(A);
+      const b = await ready(B);
+      const subA = a.connection.subscribe(player);
+      const subB = b.connection.subscribe(player);
+      assert.ok(subA && subB && subA !== subB);
+      player.play(newResource());
+      await sleep(600);
+      const [pcA, pcB] = sendPcs();
+      const frames = [voicedOf(pcA), voicedOf(pcB)];
+      assert.ok(frames[0].length >= 20 && frames[1].length >= 20);
+      assert.notEqual(frames[0][0].ssrc, frames[1][0].ssrc);
+      const shared = frames[0].filter(p => frames[1].some(q => q.payload.equals(p.payload)));
+      assert.ok(shared.length >= 20, 'payloads of the two rooms match');
+      for (const list of frames) {
+        assert.ok(list.every((p, i) => i === 0 || p.sequence === ((list[i - 1].sequence + 1) & 0xffff)), 'seq is consecutive');
+        assert.ok(list.every((p, i) => i === 0 || p.timestamp - list[i - 1].timestamp === 960), 'timestamp step is 960');
+      }
+      assert.equal(frames[0][0].marker, true);
+      assert.equal(a.connection.stats().subscribed, true);
+      assert.equal(a.connection.stats().drops, 0);
+      a.connection.destroy();
+      b.connection.destroy();
+    }).finally(cleanup));
+
+  it('subscribe returns the same subscription for the same player, replaces the old one for another player, and is undefined after destroy', () =>
+    withServers(['A'], async A => {
+      const first = makePlayer();
+      const second = makePlayer();
+      const { connection } = await ready(A);
+      const subscription = connection.subscribe(first);
+      assert.equal(connection.subscribe(first), subscription);
+      assert.equal(connection.subscription, subscription);
+      assert.equal(subscription.connection, connection);
+      assert.equal(subscription.player, first);
+      const unsubscribed = [];
+      first.on('unsubscribe', () => unsubscribed.push('first'));
+      const replacement = connection.subscribe(second);
+      assert.notEqual(replacement, subscription);
+      assert.deepEqual(unsubscribed, ['first']);
+      assert.equal(first.subscribers.length, 0);
+      assert.equal(second.subscribers.length, 1);
+      assert.equal(connection.subscription, replacement);
+      connection.destroy();
+      assert.equal(second.subscribers.length, 0, 'destroy removes the subscription');
+      assert.equal(connection.subscription, undefined);
+      assert.equal(connection.subscribe(first), undefined);
+    }).finally(cleanup));
+
+  it('stop() and play() remove the subscription; subscribe() stops the own playback without idle', () =>
+    withServers(['A'], async A => {
+      const player = makePlayer();
+      const { connection } = await ready(A);
+      connection.play(opusStream(1000), { inputType: 'opus' });
+      await sleep(80);
+      connection.subscribe(player);
+      assert.equal(connection._playback, null);
+      assert.deepEqual(connection.events.filter(e => e === 'playing' || e === 'idle'), ['playing'], 'no idle for the own playback');
+      assert.equal(connection.stats().playing, false);
+      connection.stop();
+      assert.equal(connection.subscription, undefined);
+      assert.equal(player.subscribers.length, 0);
+      connection.subscribe(player);
+      connection.play(opusStream(1000), { inputType: 'opus' });
+      assert.equal(connection.subscription, undefined, 'play() removes the subscription');
+      assert.equal(player.subscribers.length, 0);
+      await sleep(150);
+      assert.ok(voicedOf(sendPcs()[0]).length > 0);
+      connection.destroy();
+    }).finally(cleanup));
+
+  it('unsubscribe sends a tail of 5 silent packets and then nothing, while the other connection keeps playing', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      const player = makePlayer();
+      const a = await ready(A);
+      const b = await ready(B);
+      const subA = a.connection.subscribe(player);
+      b.connection.subscribe(player);
+      player.play(newResource());
+      await sleep(400);
+      const [pcA, pcB] = sendPcs();
+      subA.unsubscribe();
+      const atLeave = pcA.sendTrack.sent.length;
+      const bAtLeave = voicedOf(pcB).length;
+      await sleep(500);
+      const tail = parsed(pcA).slice(atLeave);
+      assert.equal(tail.length, 5);
+      assert.ok(tail.every(p => p.extensions.get(6)[0] === 127));
+      assert.ok(voicedOf(pcB).length - bAtLeave >= 20, 'the other room plays on');
+      assert.equal(a.connection.subscription, undefined);
+      a.connection.destroy();
+      b.connection.destroy();
+    }).finally(cleanup));
+
+  it('a connection that is not ready does not hold the other one back', () =>
+    withServers(['A'], async A => {
+      const player = makePlayer();
+      const live = await ready(A);
+      const waiting = makeConn();
+      live.connection.subscribe(player);
+      assert.ok(waiting.connection.subscribe(player));
+      player.play(newResource());
+      await sleep(400);
+      assert.ok(voicedOf(sendPcs()[0]).length >= 15);
+      assert.equal(player.playable.length, 1);
+      assert.equal(player.state.status, 'playing');
+      waiting.connection.destroy();
+      live.connection.destroy();
+    }).finally(cleanup));
+
+  it('keeps the subscription through a move to another voice server and keeps playing', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      const player = makePlayer(noSubscriberPlay);
+      const { connection, methods } = makeConn();
+      methods.onVoiceServerUpdate({ token: 't1', endpoint: A.url });
+      await connection.awaitReady(2000);
+      const subscription = connection.subscribe(player);
+      player.play(newResource());
+      await sleep(250);
+      const first = sendPcs()[0];
+      assert.ok(voicedOf(first).length > 0);
+      methods.onVoiceServerUpdate({ token: 't2', endpoint: B.url });
+      await sleep(500);
+      assert.equal(connection.subscription, subscription);
+      const second = sendPcs()[1];
+      assert.ok(voicedOf(second).length >= 10, 'packets flow into the new track');
+      assert.notEqual(parseRtp(first.sendTrack.sent[0]).ssrc, parseRtp(second.sendTrack.sent[0]).ssrc);
+      assert.equal(second.sendTrack.sent.length > 0 && parseRtp(second.sendTrack.sent[0]).marker, true);
+      connection.destroy();
+    }).finally(cleanup));
+
+  it('connection.pause() pauses only this connection and resume plays from the current place of the player', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      const player = makePlayer();
+      const a = await ready(A);
+      const b = await ready(B);
+      a.connection.subscribe(player);
+      b.connection.subscribe(player);
+      player.play(newResource());
+      await sleep(300);
+      const [pcA, pcB] = sendPcs();
+      assert.equal(a.connection.pause(), true);
+      assert.equal(a.connection.paused, true);
+      const atPause = pcA.sendTrack.sent.length;
+      await sleep(500);
+      assert.equal(pcA.sendTrack.sent.length - atPause <= 5, true, 'only the tail');
+      assert.ok(voicedOf(pcB).length >= 25);
+      assert.equal(a.connection.resume(), true);
+      await sleep(200);
+      const after = parsed(pcA).slice(atPause + 5);
+      assert.ok(after.length > 0);
+      const lastBefore = parsed(pcA)[atPause - 1];
+      assert.ok(after[0].timestamp - lastBefore.timestamp > 960 * 10, 'timestamp jumps over the pause');
+      assert.equal(after[0].sequence, (parsed(pcA)[atPause + 4].sequence + 1) & 0xffff);
+      a.connection.destroy();
+      b.connection.destroy();
+    }).finally(cleanup));
+
+  it('the source ends: subscriptions stay, every room gets a tail, the next resource plays everywhere without resubscribing', () =>
+    withServers(['A', 'B'], async (A, B) => {
+      const player = makePlayer();
+      const a = await ready(A);
+      const b = await ready(B);
+      a.connection.subscribe(player);
+      b.connection.subscribe(player);
+      player.play(newResource(20));
+      await sleep(900);
+      assert.equal(player.state.status, 'idle');
+      for (const pc of sendPcs()) assert.equal(voicedOf(pc).length, 20);
+      assert.equal(player.subscribers.length, 2);
+      assert.equal(Pacer.shared.size + Pacer.shared.producerCount, 0);
+      player.play(newResource(20));
+      await sleep(900);
+      for (const pc of sendPcs()) assert.equal(voicedOf(pc).length, 40);
+      a.connection.destroy();
+      b.connection.destroy();
+    }).finally(cleanup));
 });
