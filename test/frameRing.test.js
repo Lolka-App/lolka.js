@@ -86,4 +86,16 @@ describe('RingTap', () => {
     assert.equal(tap.take(), null);
     assert.equal(tap.skipped, 0);
   });
+
+  it('measures the lag in time, not in frames: 5 ms frames are not skipped until 10 x 20 ms behind', () => {
+    const ring = new FrameRing();
+    const tap = new RingTap(ring);
+    const small = n => ({ payload: Buffer.from([n]), samples: 240, silent: false, pos: n * 240 });
+    for (let i = 0; i < 40; i++) ring.publish(small(i)); // 200 ms
+    for (let i = 0; i < 40; i++) assert.equal(tap.take().pos, i * 240);
+    assert.equal(tap.skipped, 0);
+    for (let i = 40; i < 81; i++) ring.publish(small(i)); // 205 ms
+    assert.equal(tap.take().pos, 80 * 240, 'jumps to the newest frame');
+    assert.equal(tap.skipped, 40);
+  });
 });

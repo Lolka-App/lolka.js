@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { Readable } = require('node:stream');
 const { describe, it } = require('node:test');
 const { createAudioPlayer, AudioPlayerStatus, NoSubscriberBehavior } = require('../src/client/voice/AudioPlayer');
@@ -11,6 +12,14 @@ const { Sender } = require('../src/client/voice/media/Sender');
 const { createClock, createSink, run, sleep } = require('./helpers');
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'tone-2s.opus');
+const hasFfmpeg = (() => {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 const TAIL = Buffer.from([0xf8, 0xff, 0xfe]);
 
 const payloadOf = n => Buffer.concat([Buffer.from([0xf8]), Buffer.alloc(30, n & 0xff)]);
@@ -564,9 +573,11 @@ describe('AudioPlayer parity with @discordjs/voice', () => {
 });
 
 describe('createAudioResource', () => {
-  it('rejects inlineVolume and StreamType.Raw with a hint to use ffmpeg', () => {
-    assert.throws(() => createAudioResource(source(1), { inputType: StreamType.Opus, inlineVolume: true }), { name: 'TypeError', message: /ffmpeg/ });
-    assert.throws(() => createAudioResource(source(1), { inputType: StreamType.Raw }), { name: 'TypeError', message: /ffmpeg/ });
+  it('rejects inlineVolume with a hint to use ffmpeg and an unknown inputType', () => {
+    assert.throws(() => createAudioResource(source(1), { inputType: StreamType.Opus, inlineVolume: true }), {
+      name: 'TypeError',
+      message: /-af volume/,
+    });
     assert.throws(() => createAudioResource(source(1), { inputType: 'mp3' }), TypeError);
   });
 
@@ -599,16 +610,233 @@ describe('createAudioResource', () => {
     assert.equal(resource.ended, true);
   });
 
-  it('infers opus for a prism demuxer stream and rejects a decoder (raw) stream', () => {
+  it('infers opus for a prism demuxer stream', () => {
     const prism = require('prism-media');
     const demuxer = new prism.opus.OggDemuxer();
     const resource = createAudioResource(demuxer);
     assert.equal(resource.playStream, demuxer);
     resource._destroy();
-    assert.throws(() => createAudioResource(Object.create(prism.opus.Decoder.prototype)), { name: 'TypeError', message: /ffmpeg/ });
   });
 
-  it('a string with a non-arbitrary inputType is read as a path, an opus string is rejected', () => {
-    assert.throws(() => createAudioResource('x.opus', { inputType: 'opus' }), TypeError);
+  it('a string path is read by ffmpeg whatever the inputType says, except ogg/opus and webm/opus', async () => {
+    const wrong = createAudioResource('/nonexistent/a.mp3', { inputType: 'opus' });
+    assert.ok(wrong._playback._source.child, "'opus' with a string falls back to ffmpeg");
+    const raw = createAudioResource('/nonexistent/a.raw', { inputType: StreamType.Raw });
+    assert.ok(raw._playback._source.child, "'raw' with a string falls back to ffmpeg like in discord.js");
+    const ogg = createAudioResource(FIXTURE, { inputType: StreamType.OggOpus });
+    assert.equal(ogg._playback._source.child, null, 'ogg/opus is read without ffmpeg');
+    for (const resource of [wrong, raw, ogg]) resource._destroy();
+    await sleep(50);
+  });
+});
+
+const pcm = seconds => {
+  const samples = Math.round(48000 * seconds);
+  const buffer = Buffer.alloc(samples * 4);
+  for (let i = 0; i < samples; i++) {
+    const value = Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / 48000));
+    buffer.writeInt16LE(value, i * 4);
+    buffer.writeInt16LE(value, i * 4 + 2);
+  }
+  return buffer;
+};
+
+describe('createAudioResource with ffmpeg', { skip: !hasFfmpeg && 'ffmpeg is not installed' }, () => {
+  async function playToEnd(resource) {
+    const r = rig();
+    const room = addRoom(r);
+    r.player.play(resource);
+    await sleep(500);
+    await run(r.clock, 2000);
+    return { r, room };
+  }
+
+  it('StreamType.Raw: one second of s16le PCM goes through ffmpeg into about one second of Opus frames', async () => {
+    const resource = createAudioResource(Readable.from([pcm(1)]), { inputType: StreamType.Raw });
+    const { r, room } = await playToEnd(resource);
+    const frames = voiced(room.sink).length;
+    assert.ok(frames >= 49 && frames <= 52, `frames ${frames}`);
+    assert.ok(resource.playbackDuration >= 980 && resource.playbackDuration <= 1040, `${resource.playbackDuration} ms`);
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+  });
+
+  it('a prism VolumeTransformer is raw by its class and goes through the same path', async () => {
+    const prism = require('prism-media');
+    const volume = new prism.VolumeTransformer({ type: 's16le', volume: 0.5 });
+    volume.end(pcm(1));
+    const resource = createAudioResource(volume);
+    assert.ok(resource._playback._source.child, 'ffmpeg encodes it');
+    const { room } = await playToEnd(resource);
+    const frames = voiced(room.sink).length;
+    assert.ok(frames >= 49 && frames <= 52, `frames ${frames}`);
+  });
+
+  it('an ffmpeg that cannot read the input is an error with the real reason, not a silent end', async () => {
+    const r = rig();
+    addRoom(r);
+    const errors = [];
+    r.player.on('error', error => errors.push(error));
+    const resource = createAudioResource('/nonexistent/lolka-missing.mp3', { metadata: 'm' });
+    r.player.play(resource);
+    await sleep(800);
+    await run(r.clock, 100);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, /ffmpeg exited with code/);
+    assert.equal(errors[0].resource, resource);
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+  });
+
+  it('an ffmpeg killed in the middle of a track makes the player emit error once, then idle; the subscription stays', async () => {
+    const r = rig();
+    const room = addRoom(r);
+    const errors = [];
+    r.player.on('error', error => errors.push(error));
+    const endless = new Readable({ read() { this.push(pcm(0.2)); } });
+    const resource = createAudioResource(endless, { inputType: StreamType.Raw });
+    r.player.play(resource);
+    await sleep(500);
+    await run(r.clock, 200);
+    assert.equal(r.player.state.status, AudioPlayerStatus.Playing);
+    resource._playback._source.child.kill('SIGKILL');
+    await sleep(300);
+    await run(r.clock, 400);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, /EPIPE|ffmpeg was killed by signal SIGKILL/, 'a real reason, not an empty end');
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+    assert.equal(r.player.subscribers.length, 1);
+    assert.equal(room.sink.sent.slice(-5).every(p => p.silent), true);
+    endless.destroy();
+  });
+});
+
+const frame5ms = n => Buffer.concat([Buffer.from([0xe8]), Buffer.alloc(30, n & 0xff)]);
+
+function stream5ms(count) {
+  let i = 0;
+  return new Readable({
+    objectMode: true,
+    read() {
+      this.push(i >= count ? null : frame5ms(i++));
+    },
+  });
+}
+
+describe('AudioPlayer robustness', () => {
+  it('5 ms frames: the player and the rooms keep the real time, no resyncs (2000 ms of audio in 2000 ms)', async () => {
+    const r = rig();
+    const room = addRoom(r);
+    const resource = createAudioResource(stream5ms(800), { inputType: 'opus' });
+    r.player.play(resource);
+    await settle();
+    await run(r.clock, 2000);
+    assert.ok(resource.playbackDuration >= 1960 && resource.playbackDuration <= 2040, `${resource.playbackDuration} ms`);
+    assert.equal(r.player.stats().resyncs, 0);
+    assert.equal(room.sender.counters.resyncs, 0);
+    assert.equal(r.player.stats().underruns, 0);
+    assert.ok(voiced(room.sink).length >= 390);
+  });
+
+  it('5 ms frames and one 60 ms delay of the loop: nothing is skipped and no frame is lost', async () => {
+    const r = rig();
+    const room = addRoom(r);
+    r.player.play(createAudioResource(stream5ms(800), { inputType: 'opus' }));
+    await settle();
+    await run(r.clock, 500);
+    r.clock.stall(60);
+    await run(r.clock, 500);
+    assert.equal(room.sender.counters.skipped, 0);
+    const frames = voiced(room.sink);
+    for (let i = 1; i < frames.length; i++) assert.equal(idx(frames[i]), (idx(frames[i - 1]) + 1) & 0xff, 'no frame lost');
+    assert.ok(frames.length >= 190);
+  });
+
+  it('a stop() or pause() in a playing handler after an autopause does not break the tick', async () => {
+    for (const action of ['stop', 'pause']) {
+      const r = rig();
+      await start(r);
+      await run(r.clock, 100);
+      assert.equal(r.player.state.status, AudioPlayerStatus.AutoPaused);
+      r.player.on(AudioPlayerStatus.Playing, () => r.player[action]());
+      const errors = [];
+      process.once('uncaughtException', error => errors.push(error));
+      const room = addRoom(r);
+      await run(r.clock, 300);
+      process.removeAllListeners('uncaughtException');
+      assert.deepEqual(errors, []);
+      assert.equal(r.player.state.status, action === 'stop' ? AudioPlayerStatus.Idle : AudioPlayerStatus.Paused);
+      assert.ok(room.sink.sent.length < 20);
+      r.player.stop();
+    }
+  });
+
+  it('state events from a tick are emitted after the tick, so a slow handler does not delay the rooms', async () => {
+    const r = rig();
+    const order = [];
+    const room = addRoom(r);
+    const send = room.sink.send;
+    room.sink.send = (...args) => (order.push('send'), send(...args));
+    r.player.on(AudioPlayerStatus.Idle, () => order.push('idle'));
+    await start(r, 15);
+    await run(r.clock, 600);
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+    const lastSend = order.lastIndexOf('send');
+    assert.ok(order.indexOf('idle') > order.indexOf('send'));
+    assert.equal(order.filter(entry => entry === 'idle').length, 1);
+    assert.ok(lastSend >= 0);
+  });
+
+  it('a tick error reports AudioPlayerError with the last real resource and idles the player', async () => {
+    const r = rig();
+    addRoom(r);
+    const resource = await start(r);
+    const errors = [];
+    r.player.on('error', error => errors.push(error));
+    resource._read = () => {
+      throw new Error('read failed');
+    };
+    await run(r.clock, 100);
+    assert.equal(r.player.state.status, AudioPlayerStatus.Idle);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].message, 'read failed');
+    assert.equal(errors[0].resource, resource);
+  });
+
+  it('defaults apply for undefined behavior values', () => {
+    const player = createAudioPlayer({ behaviors: { noSubscriber: undefined, maxMissedFrames: undefined } });
+    assert.equal(player.behaviors.noSubscriber, 'pause');
+    assert.equal(player.behaviors.maxMissedFrames, 5);
+    assert.equal(createAudioPlayer({ behaviors: { maxMissedFrames: 0 } }).behaviors.maxMissedFrames, 0);
+  });
+
+  it('the RTP timestamps of a room never go back when a track is replaced inside a tick', async () => {
+    const r = rig({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+    const room = addRoom(r);
+    const open = () => {
+      const stream = new Readable({ objectMode: true, read() {} });
+      stream.feed = (from, to) => {
+        for (let i = from; i < to; i++) stream.push(payloadOf(i));
+      };
+      return stream;
+    };
+    const first = open();
+    r.player.play(createAudioResource(first, { inputType: 'opus' }));
+    first.feed(0, 30);
+    await settle();
+    await run(r.clock, 400);
+    r.clock.advance(19);
+    r.player.stop();
+    const second = open();
+    r.player.play(createAudioResource(second, { inputType: 'opus' }));
+    r.clock.advance(2);
+    second.feed(100, 130);
+    await settle();
+    await run(r.clock, 600);
+    // со всеми пакетами, включая хвост тишины между треками
+    const frames = room.sink.sent;
+    assert.ok(voiced(room.sink).length >= 40);
+    assert.ok(frames.some(p => p.silent));
+    for (let i = 1; i < frames.length; i++) {
+      assert.ok(frames[i].samples >= frames[i - 1].samples + 960, `packet ${i}: ${frames[i].samples - frames[i - 1].samples}`);
+    }
   });
 });

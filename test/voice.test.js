@@ -1034,6 +1034,16 @@ describe('VoiceConnection broadcast', () => {
       assert.equal(connection.subscribe(first), undefined);
     }).finally(cleanup));
 
+  it('subscribe() validates its argument before touching anything', () =>
+    withServers(['A'], async A => {
+      const { connection } = await ready(A);
+      connection.play(opusStream(1000), { inputType: 'opus' });
+      assert.throws(() => connection.subscribe({}), TypeError);
+      assert.throws(() => connection.subscribe(null), TypeError);
+      assert.ok(connection._playback, 'the own playback is untouched');
+      connection.destroy();
+    }));
+
   it('stop() and play() remove the subscription; subscribe() stops the own playback without idle', () =>
     withServers(['A'], async A => {
       const player = makePlayer();

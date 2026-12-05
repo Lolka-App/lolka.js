@@ -14,7 +14,7 @@ const { Pacer } = require('./media/Pacer');
 
 const FRAME_SAMPLES = 960;
 const SAMPLES_PER_MS = 48;
-const MAX_BURST_FRAMES = 3; // догонка за одно пробуждение
+const MAX_BURST_SAMPLES = 3 * FRAME_SAMPLES; // догонка за одно пробуждение
 const MAX_LAG_SAMPLES = 10 * FRAME_SAMPLES;
 
 /** @enum {string} */
@@ -99,7 +99,12 @@ class AudioPlayer extends EventEmitter {
     this._state = { status: AudioPlayerStatus.Idle };
     /** Подписки соединений на этот плеер. */
     this.subscribers = [];
-    this.behaviors = { noSubscriber: NoSubscriberBehavior.Pause, maxMissedFrames: 5, ...options.behaviors };
+    const behaviors = options.behaviors ?? {};
+    this.behaviors = {
+      ...behaviors,
+      noSubscriber: behaviors.noSubscriber ?? NoSubscriberBehavior.Pause,
+      maxMissedFrames: behaviors.maxMissedFrames ?? 5,
+    };
     if (!Object.values(NoSubscriberBehavior).includes(this.behaviors.noSubscriber)) {
       throw new TypeError(`unknown noSubscriber behavior: ${this.behaviors.noSubscriber}`);
     }
@@ -107,6 +112,7 @@ class AudioPlayer extends EventEmitter {
     this._pacer = options.pacer ?? Pacer.shared;
     this._now = options.now ?? (() => performance.now());
     this._ring = new FrameRing();
+    this._lastResource = null;
     this._active = false;
     this._inactiveAt = null;
     this._due = 0;
@@ -149,7 +155,9 @@ class AudioPlayer extends EventEmitter {
     return true;
   }
 
-  _setState(newState) {
+  // `deferEvents`: состояние меняется сразу, а события уходят в setImmediate – обработчик (например,
+  // синхронный запуск ffmpeg на `idle`) не задерживает остальные участники тика пейсера.
+  _setState(newState, deferEvents = false) {
     const oldState = this._state;
     const newResource = newState.resource;
     if (oldState.status !== AudioPlayerStatus.Idle && oldState.resource !== newResource) this._release(oldState.resource);
@@ -158,12 +166,17 @@ class AudioPlayer extends EventEmitter {
       oldState.status !== AudioPlayerStatus.Idle &&
       newState.status === AudioPlayerStatus.Playing &&
       oldState.resource !== newResource;
+    if (newResource) this._lastResource = newResource;
     this._state = newState;
     this._syncPacer();
     this._notifyTaps();
-    this.emit('stateChange', oldState, newState);
-    if (oldState.status !== newState.status || didChangeResources) this.emit(newState.status, oldState, newState);
-    this.debug?.(`state change:\nfrom ${stringifyState(oldState)}\nto ${stringifyState(newState)}`);
+    const emit = () => {
+      this.emit('stateChange', oldState, newState);
+      if (oldState.status !== newState.status || didChangeResources) this.emit(newState.status, oldState, newState);
+      this.debug?.(`state change:\nfrom ${stringifyState(oldState)}\nto ${stringifyState(newState)}`);
+    };
+    if (deferEvents) setImmediate(emit);
+    else emit();
   }
 
   _release(resource) {
@@ -303,11 +316,10 @@ class AudioPlayer extends EventEmitter {
   }
 
   onError(error) {
-    const state = this._state;
-    const resource = state.resource;
-    if (state.status !== AudioPlayerStatus.Idle) this._setState({ status: AudioPlayerStatus.Idle });
+    const resource = this._lastResource;
+    if (this._state.status !== AudioPlayerStatus.Idle) this._setState({ status: AudioPlayerStatus.Idle });
     process.nextTick(() => {
-      if (this.listenerCount('error') > 0) this.emit('error', new AudioPlayerError(error, resource));
+      if (this.listenerCount('error') > 0) this.emit('error', resource ? new AudioPlayerError(error, resource) : error);
       else throw error;
     });
   }
@@ -323,17 +335,18 @@ class AudioPlayer extends EventEmitter {
         return;
       }
       this._sent = this._due - FRAME_SAMPLES;
-      this._setState({ ...state, status: AudioPlayerStatus.Playing, missedFrames: 0 });
+      this._setState({ ...state, status: AudioPlayerStatus.Playing, missedFrames: 0 }, true);
       state = this._state;
+      if (state.status !== AudioPlayerStatus.Playing) return;
     } else if (active === 0) {
       const { noSubscriber } = this.behaviors;
       if (noSubscriber === NoSubscriberBehavior.Pause) {
         this._sent = this._due;
-        this._setState({ ...state, status: AudioPlayerStatus.AutoPaused });
+        this._setState({ ...state, status: AudioPlayerStatus.AutoPaused }, true);
         return;
       }
       if (noSubscriber === NoSubscriberBehavior.Stop) {
-        this.stop(true);
+        this._setState({ status: AudioPlayerStatus.Idle }, true);
         return;
       }
     }
@@ -343,18 +356,18 @@ class AudioPlayer extends EventEmitter {
     }
     const resource = state.resource;
     let burst = 0;
-    while (this._sent < this._due && burst < MAX_BURST_FRAMES) {
+    while (this._sent < this._due && burst < MAX_BURST_SAMPLES) {
       const frame = resource._read();
       if (!frame) {
         if (resource._drained) {
-          this._setState({ status: AudioPlayerStatus.Idle });
+          this._setState({ status: AudioPlayerStatus.Idle }, true);
           return;
         }
         // underrun: дыра во времени, как у Sender; пропущенный кадр считается как в discord.js
         this._counters.underruns++;
         this._sent = this._due;
         state.missedFrames++;
-        if (state.missedFrames >= this.behaviors.maxMissedFrames) this.stop();
+        if (state.missedFrames >= this.behaviors.maxMissedFrames) this._setState({ status: AudioPlayerStatus.Idle }, true);
         return;
       }
       frame.pos = this._sent;
@@ -363,7 +376,7 @@ class AudioPlayer extends EventEmitter {
       this._counters.framesPublished++;
       state.playbackDuration += frame.samples / SAMPLES_PER_MS;
       state.missedFrames = 0;
-      burst++;
+      burst += frame.samples;
     }
   }
 }

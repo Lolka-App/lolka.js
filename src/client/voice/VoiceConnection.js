@@ -447,6 +447,7 @@ class VoiceConnection extends EventEmitter {
    * @returns {import('./AudioPlayer').PlayerSubscription|undefined} `undefined` у уничтоженного соединения
    */
   subscribe(player) {
+    if (!player || typeof player._subscribe !== 'function') throw new TypeError('subscribe() requires an audio player');
     if (this._destroyed) return undefined;
     const existing = this._subscription;
     if (existing && existing.player === player) return existing;

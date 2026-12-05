@@ -115,7 +115,14 @@ class Pacer {
         member.onTick(ticks, Math.max(0, lateMs));
       } catch (error) {
         // ошибка одного участника не должна останавливать остальные
-        member.onError?.(error);
+        try {
+          member.onError?.(error);
+        } catch (failure) {
+          // _fire обязан дойти до _schedule: ошибку обработчика отдаём наружу отдельно
+          process.nextTick(() => {
+            throw failure;
+          });
+        }
       }
     }
   }

@@ -3,6 +3,7 @@
 // Вход -> Opus-пакеты -> 20-мс кадры. Источник кадров для Sender (отправка в пейсере — там).
 //
 //   'arbitrary' (по умолчанию): путь или Readable любого формата, ffmpeg перекодирует в Ogg/Opus
+//   'raw':       путь или Readable с PCM s16le 48 кГц стерео без заголовка; ffmpeg кодирует в Opus
 //   'ogg/opus':  Ogg/Opus без ffmpeg (путь или Readable)
 //   'webm/opus': WebM/Opus без ffmpeg (путь или Readable)
 //   'opus':      объектный Readable с готовыми Opus-пакетами
@@ -24,7 +25,7 @@ const debug = debuglog('lolkajs-voice');
 // ffmpeg ниже приоритета бота: при нехватке ядер он не отнимает время у отправки пакетов
 const FFMPEG_NICE = 10;
 
-const INPUT_TYPES = ['arbitrary', 'ogg/opus', 'webm/opus', 'opus'];
+const INPUT_TYPES = ['arbitrary', 'raw', 'ogg/opus', 'webm/opus', 'opus'];
 
 function lowerPriority(child) {
   const pid = child && child.pid;
@@ -54,9 +55,10 @@ function lowerPriority(child) {
   }
 }
 
-function ffmpegArgs(input, bitrate) {
+function ffmpegArgs(input, bitrate, raw) {
   return [
     '-analyzeduration', '0', '-loglevel', '0',
+    ...(raw ? ['-f', 's16le', '-ar', '48000', '-ac', '2'] : []),
     '-i', typeof input === 'string' ? input : 'pipe:0',
     '-vn', '-map_metadata', '-1',
     '-c:a', 'libopus', '-b:a', `${bitrate}k`, '-ar', '48000', '-ac', '2',
@@ -78,6 +80,10 @@ function createSource(input, inputType, bitrate) {
   const owned = [];
   let unpipe = null;
   let stream;
+  let ffmpeg = null; // потомок ffmpeg: его неудачный выход – ошибка источника, а не тихий конец
+  let exit = null;
+  let destroyed = false;
+  const exitWaiters = [];
 
   if (inputType === 'opus') {
     if (isPath) throw new TypeError("inputType 'opus' requires a Readable stream of Opus packets");
@@ -85,8 +91,13 @@ function createSource(input, inputType, bitrate) {
     input.on('error', onInputError);
   } else {
     let head;
-    if (inputType === 'arbitrary') {
-      head = new prism.FFmpeg({ args: ffmpegArgs(input, bitrate) });
+    if (inputType === 'arbitrary' || inputType === 'raw') {
+      head = new prism.FFmpeg({ args: ffmpegArgs(input, bitrate, inputType === 'raw') });
+      ffmpeg = head.process;
+      ffmpeg.once('close', (code, signal) => {
+        exit = { code, signal };
+        for (const waiter of exitWaiters.splice(0)) waiter();
+      });
       lowerPriority(head.process);
       owned.push(head);
       if (!isPath) {
@@ -119,13 +130,25 @@ function createSource(input, inputType, bitrate) {
   function onInputError(error) {
     errorHandler?.(error);
   }
+  const exitError = () => {
+    if (exit.code === 0) return null;
+    return new Error(exit.signal ? `ffmpeg was killed by signal ${exit.signal}` : `ffmpeg exited with code ${exit.code}`);
+  };
   return {
     stream,
+    child: ffmpeg,
+    // Вызвать `callback(error|null)`, когда ffmpeg завершился (сразу, если ffmpeg не используется).
+    afterExit(callback) {
+      if (!ffmpeg) callback(null);
+      else if (exit) callback(exitError());
+      else exitWaiters.push(() => !destroyed && callback(exitError()));
+    },
     onError(handler) {
       errorHandler = handler;
       for (const s of owned) s.on('error', handler);
     },
     destroy() {
+      destroyed = true;
       try {
         unpipe?.();
       } catch {
@@ -153,8 +176,8 @@ class OpusPlayback extends EventEmitter {
   /**
    * @param {string|import('node:stream').Readable} input
    * @param {Object} [options]
-   * @param {'arbitrary'|'ogg/opus'|'webm/opus'|'opus'} [options.inputType]
-   * @param {number} [options.bitrate] кбит/с, только для 'arbitrary'
+   * @param {'arbitrary'|'raw'|'ogg/opus'|'webm/opus'|'opus'} [options.inputType]
+   * @param {number} [options.bitrate] кбит/с, только для 'arbitrary' и 'raw'
    */
   constructor(input, { inputType = 'arbitrary', bitrate = 128 } = {}) {
     super();
@@ -165,6 +188,7 @@ class OpusPlayback extends EventEmitter {
     this._ended = false;
     this._started = false;
     this._finished = false;
+    this._endPending = false;
     this._sinkPaused = false;
 
     this._source = createSource(input, inputType, bitrate);
@@ -241,10 +265,19 @@ class OpusPlayback extends EventEmitter {
   }
 
   _onEnd() {
-    if (this._ended) return;
-    this._ended = true;
-    this._started = true;
-    this.onChange?.();
+    if (this._ended || this._endPending) return;
+    this._endPending = true;
+    // конец потока при упавшем ffmpeg – ошибка источника, а не обычный конец
+    this._source.afterExit(error => {
+      if (this._finished) return;
+      if (error) {
+        this._fail(error);
+        return;
+      }
+      this._ended = true;
+      this._started = true;
+      this.onChange?.();
+    });
   }
 }
 

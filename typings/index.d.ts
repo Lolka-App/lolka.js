@@ -8146,12 +8146,12 @@ export interface VoiceConnectionRejoinOptions {
 
 export type VoiceConnectionState = 'connecting' | 'ready' | 'error' | 'destroyed';
 
-export type VoiceInputType = 'arbitrary' | 'ogg/opus' | 'webm/opus' | 'opus';
+export type VoiceInputType = 'arbitrary' | 'raw' | 'ogg/opus' | 'webm/opus' | 'opus';
 
 export interface VoicePlayOptions {
-  /** `'arbitrary'` (по умолчанию) – любой формат через ffmpeg; `'ogg/opus'` и `'webm/opus'` – без ffmpeg; `'opus'` – объектный поток готовых Opus-пакетов. */
+  /** `'arbitrary'` (по умолчанию) – любой формат через ffmpeg; `'raw'` – PCM s16le 48 кГц стерео без заголовка через ffmpeg; `'ogg/opus'` и `'webm/opus'` – без ffmpeg; `'opus'` – объектный поток готовых Opus-пакетов. */
   inputType?: VoiceInputType;
-  /** Битрейт кодирования в кбит/с, только для `'arbitrary'` (по умолчанию 128). */
+  /** Битрейт кодирования в кбит/с, только для `'arbitrary'` и `'raw'` (по умолчанию 128). */
   bitrate?: number;
 }
 
@@ -8257,7 +8257,7 @@ export enum NoSubscriberBehavior {
   Stop = 'stop',
 }
 
-/** `Raw` оставлен для совместимости с `@discordjs/voice`, но не поддержан: `createAudioResource` бросает `TypeError`. */
+/** `Raw` – PCM s16le 48 кГц стерео без заголовка: ffmpeg кодирует его в Opus, громкость меняют в ffmpeg. */
 export enum StreamType {
   Arbitrary = 'arbitrary',
   OggOpus = 'ogg/opus',
@@ -8285,9 +8285,9 @@ export interface CreateAudioResourceOptions<T> {
   metadata?: T;
   /** Принимается для совместимости: хвост тишины у каждого канала свой, всегда 5 кадров. */
   silencePaddingFrames?: number;
-  /** Битрейт кодирования в кбит/с, только для `Arbitrary` (по умолчанию 128). */
+  /** Битрейт кодирования в кбит/с, только для `Arbitrary` и `Raw` (по умолчанию 128). */
   bitrate?: number;
-  /** Не поддержано: громкость меняют в ffmpeg. `true` даёт `TypeError`. */
+  /** Не поддержано: громкость меняют в ffmpeg (`-af volume=…`). `true` даёт `TypeError`. */
   inlineVolume?: false;
 }
 

@@ -146,4 +146,48 @@ describe('Pacer', () => {
     clock.advance(40);
     assert.equal(late.calls.length, 3, 'no timer restart, one tick per 20 ms');
   });
+
+  it('a producer whose onTick and onError both throw does not stop the sender or the schedule', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const sender = createSender();
+    const failures = [];
+    const bad = {
+      onTick() { throw new Error('tick'); },
+      onError() { throw new Error('handler'); },
+    };
+    const original = process.nextTick;
+    process.nextTick = fn => failures.push(fn);
+    try {
+      pacer.addProducer(bad);
+      pacer.add(sender);
+      clock.advance(100);
+    } finally {
+      process.nextTick = original;
+    }
+    assert.equal(sender.calls.length, 5, 'the sender keeps getting ticks');
+    assert.equal(failures.length, 5, 'handler failures are rethrown outside of the tick');
+    assert.throws(failures[0], { message: 'handler' });
+    assert.equal(pacer.running, true);
+  });
+
+  it('a late wake-up with a sender added by a producer keeps the original 20 ms grid', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const late = createSender();
+    let added = false;
+    pacer.addProducer({
+      onTick() {
+        if (added) return;
+        added = true;
+        pacer.add(late);
+      },
+    });
+    clock.advance(19);
+    clock.stall(7); // тик на 1020 просыпается на 1026
+    clock.advance(0);
+    assert.equal(late.calls.length, 1);
+    clock.advance(14); // 1040 – следующий тик на исходной сетке
+    assert.equal(late.calls.length, 2, 'the schedule was not restarted from the late wake-up');
+  });
 });

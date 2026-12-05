@@ -92,7 +92,7 @@ idle, or during longer silence inside a stream there are no packets and the spea
 
 | option | description |
 | --- | --- |
-| `inputType` | `'arbitrary'` (default): a path or a Readable in any format, encoded by ffmpeg to stereo Opus (20 ms frames, `bitrate` kbit/s, FEC) and streamed. `'ogg/opus'` / `'webm/opus'`: a path or a Readable with Ogg/Opus or WebM/Opus, sent **without ffmpeg and without re-encoding**. `'opus'`: an object-mode Readable of ready Opus packets |
+| `inputType` | `'arbitrary'` (default): a path or a Readable in any format, encoded by ffmpeg to stereo Opus (20 ms frames, `bitrate` kbit/s, FEC) and streamed. `'raw'`: a Readable with headerless s16le PCM (48 kHz, stereo), encoded by ffmpeg. `'ogg/opus'` / `'webm/opus'`: a path or a Readable with Ogg/Opus or WebM/Opus, sent **without ffmpeg and without re-encoding**. `'opus'`: an object-mode Readable of ready Opus packets |
 | `bitrate` | Encoder bitrate in kbit/s for `'arbitrary'`, default `128` |
 
 Opus packets are never decoded or re-encoded by the library. Packets that carry several 20 ms frames are split
@@ -101,7 +101,7 @@ real length – listeners play them fine, but the speaking indicator may not lig
 `play()` stops the previous one.
 
 The library keeps counters of what it sent: `connection.stats()` returns `packetsSent`, `bytesSent`, `underruns`,
-`lateTicks`, `bursts`, `resyncs`, `silentSkipped`, `drops`, plus `playing`, `paused`, `queuedFrames`,
+`lateTicks`, `bursts`, `resyncs`, `silentSkipped`, `drops`, `skipped`, plus `playing`, `paused`, `subscribed`, `queuedFrames`,
 `transportState`, `receiving` and `consumers`. All connections of a process share one 20 ms pacer; if your
 code blocks the event loop for long, expect `lateTicks`/`bursts` to grow and audio to stutter on the listener side.
 
@@ -146,6 +146,7 @@ async function joinAndListen(channel) {
 }
 
 // later: only this channel goes quiet, the others keep playing
+const subscription = await joinAndListen(channel);
 subscription.unsubscribe();
 ```
 
@@ -184,15 +185,19 @@ player's events. The subscription is `connection.subscription` (the connection's
 Code written for `@discordjs/voice` (player, resource, `subscribe`) works as it is, apart from `require('lolka.js')`, with
 these differences:
 
-- **No `inlineVolume` and no `StreamType.Raw`.** They throw a `TypeError`: the library neither decodes sound nor encodes it
-  in your process. Change the volume in ffmpeg and hand over PCM as `'arbitrary'`. `resource.volume` and `resource.encoder`
-  are always `undefined`.
+- **No `inlineVolume`.** It throws a `TypeError`: the library does not process sound in your process. Change the volume
+  in ffmpeg (for example `-af volume=0.5` when you start ffmpeg yourself). `StreamType.Raw` (headerless s16le PCM, 48 kHz,
+  stereo) works: ffmpeg encodes it to Opus once for all channels. A prism-media `Decoder` or `VolumeTransformer` passed
+  without `inputType` is treated as raw PCM. `resource.volume` and `resource.encoder` are always `undefined`.
+- **A string path is always read by ffmpeg** (as in `@discordjs/voice`), also with `inputType: 'opus'` or `'raw'`.
+- **If ffmpeg dies** (a missing file, a broken stream, the process was killed) the player emits `'error'` with the reason
+  and goes `idle`; it does not look like a normal end of the track.
 - **A missed frame is a gap, not a frame of silence.** When the source is late the channel simply sends nothing for that
   moment. `maxMissedFrames` counts them as in `@discordjs/voice`.
 - **The silence tail is always five packets and belongs to each channel.** `player.pause(interpolateSilence)`,
   `player.stop(force)` and `silencePaddingFrames` are accepted for compatibility; `stop()` always goes to `idle` at once.
 - **A string with `inputType: 'ogg/opus'` or `'webm/opus'`** is read as a path without ffmpeg.
-- **Extensions:** `createAudioResource(input, { bitrate })` for `'arbitrary'`, `player.stats()`, `connection.pause()` /
+- **Extensions:** `createAudioResource(input, { bitrate })` for `'arbitrary'` and `'raw'`, `player.stats()`, `connection.pause()` /
   `connection.resume()` for a subscribed connection.
 
 ### Receiving audio
