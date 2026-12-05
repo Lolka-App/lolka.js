@@ -11,7 +11,8 @@
 //
 // Проверяет: produce работает; второй клиент на нашем Receiver получает пакеты; у консьюмера
 // `sprop-stereo=1`; на паузе пакетов нет, после resume звук идёт; приём не создаёт лишних транспортов,
-// пока его не запросили.
+// пока его не запросили. Блок «трансляция»: два бота (`u1`, `u4`) на одном плеере, слушатель получает два
+// трека с одинаковыми пакетами и разными SSRC, `unsubscribe()` у одного не трогает другого.
 
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -23,6 +24,9 @@ import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const { joinVoiceChannel } = require('../src/client/voice/VoiceConnection');
+const { createAudioPlayer } = require('../src/client/voice/AudioPlayer');
+const { createAudioResource } = require('../src/client/voice/AudioResource');
+const { parseRtp } = require('../src/client/voice/media/rtp');
 const { VoiceSignaling } = require('../src/client/voice/VoiceSignaling');
 const { opusFromCaps, recvCapabilities } = require('../src/client/voice/media/caps');
 
@@ -175,6 +179,68 @@ async function main() {
     check(packets.get('1') - atPause >= 40, `packets flow after resume (+${packets.get('1') - atPause})`);
     const stats = bot.stats();
     check(stats.drops === 0 && stats.bursts === 0, `no drops/bursts on the sender (${JSON.stringify(stats)})`);
+
+    // трансляция: один плеер, два бота в разных комнатах-соединениях
+    bot.stop();
+    const payloads = new Map();
+    const watch = track => {
+      payloads.set(track.userId, []);
+      track.on('packet', opus => payloads.get(track.userId).push(Buffer.from(opus)));
+    };
+    listener.receiver.tracks.forEach(watch);
+    listener.on('track', watch);
+    const bot2 = join(url, 'u4');
+    connections.push(bot2);
+    await bot2.awaitReady(15000);
+    await sleep(500);
+    const sentSsrc = new Map([[bot, new Set()], [bot2, new Set()]]);
+    for (const connection of [bot, bot2]) {
+      const transport = connection._sendTransport;
+      const send = transport.send.bind(transport);
+      transport.send = rtp => (sentSsrc.get(connection).add(parseRtp(rtp).ssrc), send(rtp));
+    }
+    const player = createAudioPlayer();
+    player.on('error', error => log('player error', error.message));
+    const subscription = bot.subscribe(player);
+    bot2.subscribe(player);
+    check(Boolean(subscription) && bot.subscription === subscription, 'connection.subscribe returns the subscription');
+    player.play(createAudioResource(file, { inputType: 'ogg/opus' }));
+    await sleep(500);
+    const start1 = packets.get('1');
+    const start4 = packets.get('4') ?? 0;
+    payloads.get('4')?.splice(0);
+    payloads.get('1')?.splice(0);
+    await sleep(3000);
+    const got1 = packets.get('1') - start1;
+    const got4 = (packets.get('4') ?? 0) - start4;
+    check(got1 >= 120 && got4 >= 120, `both rooms get about 50 pkt/s from one player (u1 ${got1}, u4 ${got4} in 3 s)`);
+    const first = payloads.get('1') ?? [];
+    const second = payloads.get('4') ?? [];
+    const shift = first.findIndex(p => second[0] && p.equals(second[0]));
+    let same = 0;
+    for (let i = 0; shift >= 0 && i < 100 && shift + i < first.length && i < second.length; i++) {
+      if (first[shift + i].equals(second[i])) same++;
+    }
+    check(same >= 90, `the listener got the same packets from both rooms (${same} equal after aligning by ${shift})`);
+    const ssrc1 = [...sentSsrc.get(bot)];
+    const ssrc4 = [...sentSsrc.get(bot2)];
+    check(ssrc1.length === 1 && ssrc4.length === 1 && ssrc1[0] !== ssrc4[0], `every room sends with its own SSRC (${ssrc1}, ${ssrc4})`);
+    const track1 = [...listener.receiver.tracks.values()].find(t => t.userId === '1');
+    const track4 = [...listener.receiver.tracks.values()].find(t => t.userId === '4');
+    check(Boolean(track1) && Boolean(track4) && track1.ssrc !== track4.ssrc, 'the listener has two separate tracks');
+
+    subscription.unsubscribe();
+    await sleep(300);
+    const frozen1 = packets.get('1');
+    const before4 = packets.get('4');
+    await sleep(1500);
+    check(packets.get('1') === frozen1, `no packets from the unsubscribed room (${frozen1} -> ${packets.get('1')})`);
+    check(packets.get('4') - before4 >= 60, `the other room plays on (+${packets.get('4') - before4} in 1.5 s)`);
+    const stats1 = bot.stats();
+    const stats4 = bot2.stats();
+    check(stats1.drops === 0 && stats4.drops === 0, `no drops on the broadcast senders (${stats1.drops}, ${stats4.drops})`);
+    check(stats4.skipped === 0 && player.stats().underruns === 0, `nothing skipped, no player underruns (${JSON.stringify(player.stats())})`);
+    player.stop();
   } finally {
     for (const connection of connections) connection.destroy();
     backend.close();

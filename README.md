@@ -109,6 +109,92 @@ ffmpeg is started with a lowered priority so it does not get in the way of sendi
 per 50 voice channels when you re-encode (even more under a hard CPU limit such as a container or Kubernetes limit);
 ready Opus (`'ogg/opus'`, `'webm/opus'`, `'opus'`) hardly loads the CPU.
 
+### Playing one track in many channels
+
+Radio and music bots often play the same thing in many channels at once. Calling `connection.play()` in every
+channel reads and encodes the sound once per channel – with a hundred channels that is several CPU cores spent on
+ffmpeg alone. A **player** reads and encodes the sound once and plays it into every channel that is subscribed to it.
+
+The API is the one from `@discordjs/voice`: `createAudioPlayer`, `createAudioResource`, `connection.subscribe(player)`.
+
+```js
+const {
+	joinVoiceChannel,
+	createAudioPlayer,
+	createAudioResource,
+	AudioPlayerStatus,
+	NoSubscriberBehavior,
+} = require('lolka.js');
+
+// For live radio keep playing when nobody listens and tolerate short network hiccups
+const player = createAudioPlayer({
+	behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: 250 },
+});
+player.on('error', (error) => console.error(error.message, error.resource.metadata));
+player.on(AudioPlayerStatus.Idle, () => player.play(createAudioResource(nextTrack(), { metadata: { title: 'next' } })));
+player.play(createAudioResource('radio.mp3', { metadata: { title: 'radio' } }));
+
+// every channel the bot joins hears the same track
+async function joinAndListen(channel) {
+	const connection = joinVoiceChannel({
+		channelId: channel.id,
+		guildId: channel.guild.id,
+		adapterCreator: channel.guild.voiceAdapterCreator,
+	});
+	await connection.awaitReady();
+	return connection.subscribe(player); // PlayerSubscription
+}
+
+// later: only this channel goes quiet, the others keep playing
+subscription.unsubscribe();
+```
+
+- **One source, many channels.** `player.play()`, `pause()`, `unpause()` and `stop()` act on all subscribed channels at
+  once. When a track ends the player goes `idle`, the channels stay subscribed, and the next `player.play()` sounds in all
+  of them.
+- **Joining late.** A channel that subscribes in the middle of a track plays it from the place the player is at now.
+- **Per-channel control.** `subscription.unsubscribe()` (or `connection.stop()`, `connection.destroy()`) removes only that
+  channel. `connection.pause()` / `connection.resume()` pause only that channel; after `resume()` it plays from the place
+  the player is at now, what it missed is not replayed. A connection has one subscription at a time: `connection.subscribe()`
+  with another player replaces the old subscription, and with the same player returns the existing one. It returns
+  `undefined` once the connection is destroyed.
+- **Moving.** A subscription survives a move of the channel to another voice server.
+- **Nobody is listening.** With the default `NoSubscriberBehavior.Pause` the player pauses itself when no channel can receive
+  sound (all are paused, not connected yet, or there are none) and continues when one can: a file does not move on while
+  nobody listens, and ffmpeg stands still. `NoSubscriberBehavior.Play` keeps the clock and the source running, so a channel
+  that joins hears the live broadcast – use it for radio. `NoSubscriberBehavior.Stop` stops the player on the first moment
+  without a channel that can receive, exactly as in `@discordjs/voice`.
+- **Live streams.** `maxMissedFrames` (default 5, as in `@discordjs/voice`) is how many frames in a row the source may be
+  late before the player stops. A live stream over a flaky network needs a larger value, otherwise the first short hiccup
+  stops the player.
+- **A slow channel does not slow the others.** A channel that cannot keep up skips ahead to the current place;
+  `connection.stats().skipped` counts the skipped frames.
+- **One process.** A player lives inside one process. If the bot runs in several processes (shards), create a player in
+  each: the sound is then encoded once per process, not once per channel.
+
+`player.stats()` returns `status`, `subscribers`, `activeSubscribers`, `queuedFrames`, `framesPublished`, `underruns` and
+`resyncs`.
+
+`connection.play(input)` still works as before and is the short way to play into one channel. It removes the connection's
+subscription. `connection.subscribe(player)` stops the connection's own playback (without an `'idle'` event). The
+connection's `'playing'` and `'idle'` events belong to `connection.play()` only; for a subscribed connection watch the
+player's events. The subscription is `connection.subscription` (the connection's `state` is a string here, so it is not
+`state.subscription` as in `@discordjs/voice`).
+
+Code written for `@discordjs/voice` (player, resource, `subscribe`) works as it is, apart from `require('lolka.js')`, with
+these differences:
+
+- **No `inlineVolume` and no `StreamType.Raw`.** They throw a `TypeError`: the library neither decodes sound nor encodes it
+  in your process. Change the volume in ffmpeg and hand over PCM as `'arbitrary'`. `resource.volume` and `resource.encoder`
+  are always `undefined`.
+- **A missed frame is a gap, not a frame of silence.** When the source is late the channel simply sends nothing for that
+  moment. `maxMissedFrames` counts them as in `@discordjs/voice`.
+- **The silence tail is always five packets and belongs to each channel.** `player.pause(interpolateSilence)`,
+  `player.stop(force)` and `silencePaddingFrames` are accepted for compatibility; `stop()` always goes to `idle` at once.
+- **A string with `inputType: 'ogg/opus'` or `'webm/opus'`** is read as a path without ffmpeg.
+- **Extensions:** `createAudioResource(input, { bitrate })` for `'arbitrary'`, `player.stats()`, `connection.pause()` /
+  `connection.resume()` for a subscribed connection.
+
 ### Receiving audio
 
 Receiving is off until you ask for it: the bot does not create a receive transport and does not consume anybody's
@@ -194,6 +280,7 @@ a participant started or stopped talking.
 - `play()` accepts a second argument (`inputType`, `bitrate`); audio is now encoded to Opus once by ffmpeg (or sent as is for
   Opus inputs) instead of being fed to libwebrtc as PCM. After a short silence tail (five packets) the bot sends nothing while paused, idle and in silence.
 - New: `pause()`, `resume()`, `unpause()`, `paused`, `receiver`, `stats()`, `joinVoiceChannel({ receive })`, the `'speaking'` event.
+- New: `createAudioPlayer`, `createAudioResource` and `connection.subscribe(player)` – one track in many channels, read and encoded once (see "Playing one track in many channels").
 - Everything else (`joinVoiceChannel`, `awaitReady`, `rejoin`, `stop`, `destroy`, `kickGraceMs` and the
   `ready` / `playing` / `idle` / `destroyed` / `error` events) is unchanged.
 
