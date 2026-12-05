@@ -80,4 +80,70 @@ describe('Pacer', () => {
     assert.equal(good.calls.length, 5);
     assert.equal(errors.length, 5);
   });
+
+  it('calls producers before senders on every tick', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const order = [];
+    const producer = { onTick() { order.push('producer'); } };
+    const sender = { onTick() { order.push('sender'); } };
+    pacer.add(sender);
+    pacer.addProducer(producer);
+    clock.advance(60);
+    assert.deepEqual(order, ['producer', 'sender', 'producer', 'sender', 'producer', 'sender']);
+    assert.equal(pacer.size, 1);
+    assert.equal(pacer.producerCount, 1);
+  });
+
+  it('keeps the timer while a producer exists and stops once both sets are empty', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const producer = createSender();
+    pacer.addProducer(producer);
+    assert.equal(pacer.running, true);
+    clock.advance(100);
+    assert.equal(producer.calls.length, 5);
+    const sender = createSender();
+    pacer.add(sender);
+    pacer.remove(sender);
+    assert.equal(pacer.running, true, 'a producer still needs the timer');
+    pacer.removeProducer(producer);
+    assert.equal(pacer.running, false);
+    assert.equal(clock.timers.length, 0);
+  });
+
+  it('a throwing producer reports to its onError and does not stop the others', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const errors = [];
+    const bad = { onTick() { throw new Error('boom'); }, onError: e => errors.push(e.message) };
+    const good = createSender();
+    const sender = createSender();
+    pacer.addProducer(bad);
+    pacer.addProducer(good);
+    pacer.add(sender);
+    clock.advance(60);
+    assert.equal(good.calls.length, 3);
+    assert.equal(sender.calls.length, 3);
+    assert.equal(errors.length, 3);
+  });
+
+  it('a sender added by a producer in the same tick is visited in that tick and keeps the schedule', () => {
+    const clock = createClock();
+    const pacer = new Pacer(clock);
+    const late = createSender();
+    let added = false;
+    const producer = {
+      onTick() {
+        if (added) return;
+        added = true;
+        pacer.add(late);
+      },
+    };
+    pacer.addProducer(producer);
+    clock.advance(20);
+    assert.equal(late.calls.length, 1);
+    clock.advance(40);
+    assert.equal(late.calls.length, 3, 'no timer restart, one tick per 20 ms');
+  });
 });
