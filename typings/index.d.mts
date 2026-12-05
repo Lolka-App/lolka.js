@@ -8171,6 +8171,10 @@ export interface VoiceConnectionStats {
   resyncs: number;
   silentSkipped: number;
   drops: number;
+  /** Кадры плеера, пропущенные соединением из-за отставания. */
+  skipped: number;
+  /** Соединение подписано на плеер. */
+  subscribed: boolean;
 }
 
 export interface RemoteAudioPacketInfo {
@@ -8222,6 +8226,10 @@ export class VoiceConnection extends EventEmitter {
   public resume(): boolean;
   public unpause(): boolean;
   public stats(): VoiceConnectionStats;
+  /** Подписка на плеер. `state` здесь строка, поэтому подписка лежит отдельно, а не в `state.subscription`. */
+  public readonly subscription: PlayerSubscription | undefined;
+  /** Подписаться на плеер; `undefined` у уничтоженного соединения. Новая подписка снимает прежнюю. */
+  public subscribe(player: AudioPlayer): PlayerSubscription | undefined;
   public destroy(): void;
   public on(event: 'ready' | 'playing' | 'idle' | 'destroyed', listener: () => void): this;
   public on(event: 'error', listener: (error: Error) => void): this;
@@ -8234,6 +8242,175 @@ export class VoiceConnection extends EventEmitter {
 }
 
 export function joinVoiceChannel(options: VoiceConnectionOptions): VoiceConnection;
+
+export enum AudioPlayerStatus {
+  AutoPaused = 'autopaused',
+  Buffering = 'buffering',
+  Idle = 'idle',
+  Paused = 'paused',
+  Playing = 'playing',
+}
+
+export enum NoSubscriberBehavior {
+  Pause = 'pause',
+  Play = 'play',
+  Stop = 'stop',
+}
+
+/** `Raw` оставлен для совместимости с `@discordjs/voice`, но не поддержан: `createAudioResource` бросает `TypeError`. */
+export enum StreamType {
+  Arbitrary = 'arbitrary',
+  OggOpus = 'ogg/opus',
+  Opus = 'opus',
+  Raw = 'raw',
+  WebmOpus = 'webm/opus',
+}
+
+export interface AudioPlayerBehaviors {
+  /** Что делать, когда некому слать звук (по умолчанию `Pause`). */
+  noSubscriber: NoSubscriberBehavior;
+  /** Сколько кадров подряд плеер может не получить из ресурса, прежде чем остановиться (по умолчанию 5). */
+  maxMissedFrames: number;
+}
+
+export interface CreateAudioPlayerOptions {
+  /** `false` отключает событие `'debug'`. */
+  debug?: boolean;
+  behaviors?: Partial<AudioPlayerBehaviors>;
+}
+
+export interface CreateAudioResourceOptions<T> {
+  /** Для строки по умолчанию `Arbitrary`, для потока тип выводится по классу потока prism-media, иначе `Arbitrary`. */
+  inputType?: StreamType;
+  metadata?: T;
+  /** Принимается для совместимости: хвост тишины у каждого канала свой, всегда 5 кадров. */
+  silencePaddingFrames?: number;
+  /** Битрейт кодирования в кбит/с, только для `Arbitrary` (по умолчанию 128). */
+  bitrate?: number;
+  /** Не поддержано: громкость меняют в ffmpeg. `true` даёт `TypeError`. */
+  inlineVolume?: false;
+}
+
+export class AudioResource<T = unknown> {
+  private constructor();
+  public readonly edges: readonly never[];
+  public readonly playStream: Readable;
+  public readonly metadata: T;
+  /** Всегда `undefined`: громкость меняют в ffmpeg. */
+  public readonly volume?: undefined;
+  /** Всегда `undefined`: звук в процессе не кодируется. */
+  public readonly encoder?: undefined;
+  public audioPlayer?: AudioPlayer;
+  public playbackDuration: number;
+  public readonly started: boolean;
+  public readonly silencePaddingFrames: number;
+  public readonly readable: boolean;
+  public readonly ended: boolean;
+}
+
+export function createAudioResource<T>(
+  input: string | Readable,
+  options: CreateAudioResourceOptions<T> & Required<Pick<CreateAudioResourceOptions<T>, 'metadata'>>,
+): AudioResource<T>;
+export function createAudioResource(
+  input: string | Readable,
+  options?: Omit<CreateAudioResourceOptions<null>, 'metadata'>,
+): AudioResource<null>;
+
+export interface AudioPlayerIdleState {
+  status: AudioPlayerStatus.Idle;
+}
+
+export interface AudioPlayerBufferingState {
+  status: AudioPlayerStatus.Buffering;
+  resource: AudioResource;
+}
+
+export interface AudioPlayerPlayingState {
+  status: AudioPlayerStatus.Playing;
+  missedFrames: number;
+  playbackDuration: number;
+  resource: AudioResource;
+}
+
+export interface AudioPlayerPausedState {
+  status: AudioPlayerStatus.Paused | AudioPlayerStatus.AutoPaused;
+  missedFrames: number;
+  playbackDuration: number;
+  resource: AudioResource;
+}
+
+export type AudioPlayerState =
+  | AudioPlayerBufferingState
+  | AudioPlayerIdleState
+  | AudioPlayerPausedState
+  | AudioPlayerPlayingState;
+
+export interface AudioPlayerStats {
+  status: AudioPlayerStatus;
+  subscribers: number;
+  /** Подписки, которым плеер может слать звук прямо сейчас. */
+  activeSubscribers: number;
+  queuedFrames: number;
+  framesPublished: number;
+  underruns: number;
+  resyncs: number;
+}
+
+export class AudioPlayerError extends Error {
+  public constructor(error: Error, resource: AudioResource);
+  public resource: AudioResource;
+}
+
+export class PlayerSubscription {
+  private constructor();
+  public readonly connection: VoiceConnection;
+  public readonly player: AudioPlayer;
+  /** Отписать только это соединение. */
+  public unsubscribe(): void;
+}
+
+export class AudioPlayer extends EventEmitter {
+  public constructor(options?: CreateAudioPlayerOptions);
+  public readonly behaviors: AudioPlayerBehaviors;
+  public readonly debug: ((message: string) => void) | null;
+  public readonly subscribers: PlayerSubscription[];
+  /** Соединения, которым плеер может слать звук прямо сейчас. */
+  public readonly playable: VoiceConnection[];
+  public readonly state: AudioPlayerState;
+  public play<T>(resource: AudioResource<T>): void;
+  public pause(interpolateSilence?: boolean): boolean;
+  public unpause(): boolean;
+  public stop(force?: boolean): boolean;
+  public checkPlayable(): boolean;
+  public stats(): AudioPlayerStats;
+  public on(event: 'error', listener: (error: AudioPlayerError) => void): this;
+  public on(event: 'debug', listener: (message: string) => void): this;
+  public on(event: 'stateChange', listener: (oldState: AudioPlayerState, newState: AudioPlayerState) => void): this;
+  public on(event: 'subscribe' | 'unsubscribe', listener: (subscription: PlayerSubscription) => void): this;
+  public on<T extends AudioPlayerStatus>(
+    event: T,
+    listener: (oldState: AudioPlayerState, newState: AudioPlayerState & { status: T }) => void,
+  ): this;
+  public once(event: 'error', listener: (error: AudioPlayerError) => void): this;
+  public once(event: 'debug', listener: (message: string) => void): this;
+  public once(event: 'stateChange', listener: (oldState: AudioPlayerState, newState: AudioPlayerState) => void): this;
+  public once(event: 'subscribe' | 'unsubscribe', listener: (subscription: PlayerSubscription) => void): this;
+  public once<T extends AudioPlayerStatus>(
+    event: T,
+    listener: (oldState: AudioPlayerState, newState: AudioPlayerState & { status: T }) => void,
+  ): this;
+  public off(event: 'error', listener: (error: AudioPlayerError) => void): this;
+  public off(event: 'debug', listener: (message: string) => void): this;
+  public off(event: 'stateChange', listener: (oldState: AudioPlayerState, newState: AudioPlayerState) => void): this;
+  public off(event: 'subscribe' | 'unsubscribe', listener: (subscription: PlayerSubscription) => void): this;
+  public off<T extends AudioPlayerStatus>(
+    event: T,
+    listener: (oldState: AudioPlayerState, newState: AudioPlayerState & { status: T }) => void,
+  ): this;
+}
+
+export function createAudioPlayer(options?: CreateAudioPlayerOptions): AudioPlayer;
 
 //#endregion
 

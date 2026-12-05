@@ -240,6 +240,17 @@ import {
   VoiceConnection,
   VoiceConnectionStats,
   VoiceReceiver,
+  AudioPlayer,
+  AudioPlayerError,
+  AudioPlayerState,
+  AudioPlayerStats,
+  AudioPlayerStatus,
+  AudioResource,
+  NoSubscriberBehavior,
+  PlayerSubscription,
+  StreamType,
+  createAudioPlayer,
+  createAudioResource,
 } from './index.js';
 import {
   expectAssignable,
@@ -3071,6 +3082,63 @@ await guildScheduledEventManager.edit(snowflake, { recurrenceRule: null });
 }
 
 declare const voiceConnection: VoiceConnection;
+declare const readableStream: Readable;
+{
+  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: 250 }, debug: false });
+  expectType<AudioPlayer>(player);
+  expectType<AudioPlayerState>(player.state);
+  expectType<PlayerSubscription[]>(player.subscribers);
+  expectType<VoiceConnection[]>(player.playable);
+  expectType<boolean>(player.pause());
+  expectType<boolean>(player.pause(false));
+  expectType<boolean>(player.unpause());
+  expectType<boolean>(player.stop());
+  expectType<boolean>(player.stop(true));
+  expectType<boolean>(player.checkPlayable());
+  expectType<AudioPlayerStats>(player.stats());
+  expectType<AudioPlayerStatus>(player.stats().status);
+
+  const resource = createAudioResource('radio.mp3');
+  expectType<AudioResource<null>>(resource);
+  expectType<null>(resource.metadata);
+  expectType<undefined>(resource.volume);
+  expectType<undefined>(resource.encoder);
+  expectType<Readable>(resource.playStream);
+  expectType<number>(resource.playbackDuration);
+  expectType<AudioPlayer | undefined>(resource.audioPlayer);
+  const tagged = createAudioResource(readableStream, { inputType: StreamType.OggOpus, metadata: { title: 'track' }, bitrate: 96 });
+  expectType<AudioResource<{ title: string }>>(tagged);
+  expectType<string>(tagged.metadata.title);
+  player.play(tagged);
+
+  // громкость меняют в ffmpeg
+  // @ts-expect-error inlineVolume is not supported
+  createAudioResource('radio.mp3', { inlineVolume: true });
+
+  player.on('error', error => {
+    expectType<AudioPlayerError>(error);
+    expectType<AudioResource>(error.resource);
+  });
+  player.on('stateChange', (oldState, newState) => {
+    expectType<AudioPlayerState>(oldState);
+    expectType<AudioPlayerState>(newState);
+  });
+  player.on(AudioPlayerStatus.Idle, (oldState, newState) => {
+    expectType<AudioPlayerState>(oldState);
+    expectType<AudioPlayerState & { status: AudioPlayerStatus.Idle }>(newState);
+  });
+  player.on('subscribe', subscription => expectType<PlayerSubscription>(subscription));
+  player.on('unsubscribe', subscription => expectType<PlayerSubscription>(subscription));
+  player.on('debug', message => expectType<string>(message));
+
+  const subscription = voiceConnection.subscribe(player);
+  if (subscription) {
+    expectType<VoiceConnection>(subscription.connection);
+    expectType<AudioPlayer>(subscription.player);
+    expectType<void>(subscription.unsubscribe());
+  }
+}
+
 {
   expectType<VoiceReceiver>(voiceConnection.receiver);
   expectAssignable<Readable>(voiceConnection.receiver.subscribe('1'));
@@ -3080,6 +3148,10 @@ declare const voiceConnection: VoiceConnection;
   expectType<boolean>(voiceConnection.resume());
   expectType<VoiceConnectionStats>(voiceConnection.stats());
   voiceConnection.play('song.opus', { inputType: 'ogg/opus', bitrate: 96 });
+  expectType<PlayerSubscription | undefined>(voiceConnection.subscribe(createAudioPlayer()));
+  expectType<PlayerSubscription | undefined>(voiceConnection.subscription);
+  expectType<boolean>(voiceConnection.stats().subscribed);
+  expectType<number>(voiceConnection.stats().skipped);
   voiceConnection.on('track', (track, userId, producerId) => {
     expectType<RemoteAudioTrack>(track);
     expectType<string>(userId);
