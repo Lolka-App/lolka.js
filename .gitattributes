@@ -1,0 +1,4 @@
+# Вложенный голосовой слой и бинари (tools/vendor-voice.sh): ни перевода строк, ни слияния, sha256 в MANIFEST.json
+# должны совпадать с файлами байт в байт.
+src/client/voice/_lolka_voice/** -text
+*.node binary

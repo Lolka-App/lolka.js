@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - run: npm install -g npm@latest
+      - run: npm ci
+      # бинари 7 платформ должны лежать в git: тест требует их всех
+      - run: npm test
+        env:
+          LOLKA_RELEASE_CHECK: '1'
+      # проверка пакета: распаковка, сверка с манифестом (7 платформ), размеры, установка без скриптов, загрузка ядра
+      - run: node tools/check_pack.mjs --release --out "$RUNNER_TEMP/lolka.js.tgz"
+      # публикуется именно проверенный tarball
+      - run: npm publish "$RUNNER_TEMP/lolka.js.tgz" --access public --provenance

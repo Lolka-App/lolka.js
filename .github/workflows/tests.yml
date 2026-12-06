@@ -1,0 +1,104 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # быстрая проверка на всех версиях Node: тесты идут на настоящем ядре (нужен бинарь linux-x86_64 в пакете)
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.20', 20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm test
+
+  # полный npm test на настоящем ядре, Node 18.20 и 24, на всех нативных целях
+  native:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+        node: ['18.20', 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm test
+
+  # musl x64: Alpine-контейнер (actions/checkout и JS-экшены работают в нём только на x64-раннере)
+  musl-x64:
+    runs-on: ubuntu-24.04
+    container:
+      image: node:${{ matrix.node }}-alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 24]
+    steps:
+      - run: apk add --no-cache git ffmpeg
+      - uses: actions/checkout@v4
+      - run: node --version
+      - run: npm ci
+      - run: npm test
+
+  # musl arm64: checkout на хосте, тесты в контейнере Alpine через docker run (контейнерные экшены на arm-раннере не стартуют)
+  musl-arm64:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/w" -w /w node:${{ matrix.node }}-alpine sh -c 'node --version && apk add --no-cache ffmpeg && npm ci && npm test'
+
+  # glibc 2.28 (самая старая поддерживаемая): AlmaLinux 8 и официальный tarball Node 18
+  glibc-2-28:
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: almalinux:8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            node-platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            node-platform: linux-arm64
+    steps:
+      - run: dnf install -y git tar xz
+      - uses: actions/checkout@v4
+      - name: Install Node 18.20
+        run: |
+          curl -fsSL "https://nodejs.org/dist/v18.20.8/node-v18.20.8-${{ matrix.node-platform }}.tar.xz" -o /tmp/node.tar.xz
+          mkdir -p /opt/node && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1
+          echo /opt/node/bin >> "$GITHUB_PATH"
+      - run: node --version
+      - run: npm ci
+      - run: npm test
+
+  # собранный пакет: распаковка, сверка с манифестом, установка с --ignore-scripts, загрузка ядра
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: node tools/check_pack.mjs

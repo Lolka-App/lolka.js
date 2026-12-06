@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+.DS_Store
+
+# Вложенный голосовой слой целиком лежит в git (в том числе core.node): глобальный игнор бинарей его бы спрятал.
+!src/client/voice/_lolka_voice/
+!src/client/voice/_lolka_voice/**
