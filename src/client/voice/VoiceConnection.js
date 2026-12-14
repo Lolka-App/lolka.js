@@ -268,7 +268,7 @@ class VoiceConnection extends EventEmitter {
       player: this._player,
       receive: this._wantReceive,
       recvRebuildThreshold: VoiceConnection.recvRebuildThreshold,
-      // кик или обрыв сигналинга: при переезде за ним сразу следует новый Voice Server Update
+      // кик, обрыв сигналинга или потеря голосового транспорта: при переезде за ним сразу следует новый Voice Server Update
       onClosed: () => {
         if (current()) this._scheduleKickDestroy();
       },

@@ -5,7 +5,7 @@
 // _consume, _onNotification). Соединение (VoiceConnection) остаётся у владельца: адаптер, op 4, rejoin, kick grace.
 //
 // `onClosed(reason)` вызывается, когда сессия закончилась не по инициативе владельца: `'kicked'` (сервер выкинул
-// пира, например при переезде в другой канал) или `'disconnected'` (оборвался сигналинг).
+// пира, например при переезде в другой канал) или `'disconnected'` (оборвался сигналинг либо пропал уже поднятый транспорт: UDP до сервера не ходит).
 //
 // Порядок старта – как `_startSession` в lolka.js: сигналинг, router caps, send-транспорт, produce, отправитель,
 // приём (если запрошен). Отправитель (`SendPlayer`) принадлежит владельцу и переживает сессии: сессия только
@@ -34,6 +34,7 @@ class VoiceSession {
    * @param {boolean} [options.receive] включить приём сразу при старте
    * @param {number} [options.recvRebuildThreshold] сколько закрытых секций терпит recv-транспорт до пересоздания
    * @param {number} [options.requestTimeoutMs]
+   * @param {number} [options.disconnectedGraceMs] сколько поднятый транспорт терпит `disconnected` до потери
    * @param {(reason: 'kicked' | 'disconnected') => void} [options.onClosed]
    * @param {(remote: import('./receive').RemoteAudio) => void} [options.onTrack]
    * @param {(remote: import('./receive').RemoteAudio) => void} [options.onTrackEnded]
@@ -49,6 +50,7 @@ class VoiceSession {
     receive = false,
     recvRebuildThreshold = DEFAULT_MAX_CLOSED_SECTIONS,
     requestTimeoutMs = 15000,
+    disconnectedGraceMs,
     onClosed,
     onTrack,
     onTrackEnded,
@@ -62,6 +64,7 @@ class VoiceSession {
     this._name = name;
     this._recvRebuildThreshold = recvRebuildThreshold;
     this._requestTimeoutMs = requestTimeoutMs;
+    this._disconnectedGraceMs = disconnectedGraceMs;
     this._onClosed = onClosed;
     this._onTrack = onTrack;
     this._onTrackEnded = onTrackEnded;
@@ -172,7 +175,7 @@ class VoiceSession {
     }
     this._started = true;
     // requestReceive() мог прийти между проверкой в _start() и этой строкой
-    if (this._receiveWanted && !(this._receiving && this._producersSynced)) this.requestReceive();
+    if (this._pendingClose === null && this._receiveWanted && !(this._receiving && this._producersSynced)) this.requestReceive();
     const pending = this._pendingClose;
     this._pendingClose = null;
     if (pending !== null) this._notifyClosed(pending);
@@ -198,7 +201,15 @@ class VoiceSession {
     const cname = `lolka-${randomU32().toString(36)}`;
     const params = await this._request('createWebRtcTransport', { direction: 'send', bwe: false });
     this._check();
-    const transport = new SendTransport(this._runtime, { name: `${this._name}-send`, params, opus, ssrc, cname });
+    const transport = new SendTransport(this._runtime, {
+      name: `${this._name}-send`,
+      params,
+      opus,
+      ssrc,
+      cname,
+      disconnectedGraceMs: this._disconnectedGraceMs,
+      onLost: (state, lost) => this._onTransportLost(state, lost),
+    });
     this.sendTransport = transport;
     await transport.connect((method, data) => this._request(method, data));
     this._check();
@@ -235,6 +246,8 @@ class VoiceSession {
         onTrackEnded: remote => this._safe(this._onTrackEnded, remote),
         onError: error => this._fail(error),
         maxClosedSections: this._recvRebuildThreshold,
+        disconnectedGraceMs: this._disconnectedGraceMs,
+        onTransportLost: (state, lost) => this._onTransportLost(state, lost),
       });
       this._recv = session;
       try {
@@ -281,12 +294,19 @@ class VoiceSession {
     this._safe(this._onClosed, reason);
   }
 
+  // Поднятый транспорт пропал при живом сигналинге: закрываем сессию так же, как при обрыве сигналинга
+  _onTransportLost(state, transport) {
+    if (this._closed) return;
+    debug('transport %s lost (%s), closing session', transport.peer.id, state);
+    this._notifyClosed('disconnected');
+  }
+
   async _onNotification(method, data) {
     if (this._closed) return;
     debug('notification %s', method);
     const recv = this._recv;
     if (method === 'newProducer') {
-      if (this._receiving) await this._consume(data.producerId, data.userId, data.kind, data.peerId);
+      if (this._receiving && !this._closeNotified && this._pendingClose === null) await this._consume(data.producerId, data.userId, data.kind, data.peerId);
     } else if (method === 'producerClosed') {
       if (recv && data.producerId) recv.producerClosed(data.producerId);
     } else if (method === 'peerClosed') {

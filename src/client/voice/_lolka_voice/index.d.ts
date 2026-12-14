@@ -171,6 +171,8 @@ export interface VoiceSessionOptions {
   receive?: boolean;
   recvRebuildThreshold?: number;
   requestTimeoutMs?: number;
+  /** Страховка: сколько уже поднятый транспорт может провисеть в `disconnected`, прежде чем сессия закроется (по умолчанию 20000). Обычно потерю сообщают `failed`/`closed` */
+  disconnectedGraceMs?: number;
   onClosed?: (reason: 'kicked' | 'disconnected') => void;
   onTrack?: (remote: RemoteAudio) => void;
   onTrackEnded?: (remote: RemoteAudio) => void;

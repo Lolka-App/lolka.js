@@ -98,9 +98,23 @@ class RecvSession {
    * @param {(remote: RemoteAudio) => void} options.onTrack
    * @param {(remote: RemoteAudio) => void} [options.onTrackEnded] продюсер закрылся (после `onTrack`)
    * @param {(error: Error) => void} [options.onError] ошибки фоновых операций (закрытие, пересоздание)
+   * @param {(state: string, transport: RecvTransport) => void} [options.onTransportLost] recv-транспорт пропал
+   *   (см. PeerTransport `onLost`); закрытие сессии и плановое пересоздание его не вызывают
    * @param {number} [options.maxClosedSections]
+   * @param {number} [options.disconnectedGraceMs]
    */
-  constructor({ runtime, request, opus, name, onTrack, onTrackEnded, onError, maxClosedSections = DEFAULT_MAX_CLOSED_SECTIONS }) {
+  constructor({
+    runtime,
+    request,
+    opus,
+    name,
+    onTrack,
+    onTrackEnded,
+    onError,
+    onTransportLost,
+    maxClosedSections = DEFAULT_MAX_CLOSED_SECTIONS,
+    disconnectedGraceMs,
+  }) {
     this._runtime = runtime;
     this._request = request;
     this._opus = opus;
@@ -108,6 +122,8 @@ class RecvSession {
     this._onTrack = onTrack;
     this._onTrackEnded = onTrackEnded ?? (() => {});
     this._onError = onError ?? (() => {});
+    this._onTransportLost = onTransportLost;
+    this._disconnectedGraceMs = disconnectedGraceMs;
     this._maxClosed = maxClosedSections;
     this._consumers = new Map(); // producerId -> RemoteAudio
     this._byConsumerId = new Map();
@@ -139,7 +155,14 @@ class RecvSession {
   }
 
   _newTransport(params) {
-    const transport = new RecvTransport(this._runtime, { name: `${this._name}-recv`, params });
+    const transport = new RecvTransport(this._runtime, {
+      name: `${this._name}-recv`,
+      params,
+      disconnectedGraceMs: this._disconnectedGraceMs,
+      onLost: (state, lost) => {
+        if (!this.closed) this._onTransportLost?.(state, lost);
+      },
+    });
     this._unroutes.set(
       transport,
       this._runtime.router.route('opus', transport.peer.id, ev => {

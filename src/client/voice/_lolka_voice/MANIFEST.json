@@ -24,14 +24,14 @@
     "core.d.ts": "75a80faf872fd469480671ab65b89f6c0330e4c2ae8047c5415fca42b6e147a4",
     "errors.js": "1b0cb8a313e302a534aa23bdad8ffabebfe1ac619205111456956f31d9aa11a0",
     "events.js": "cb85d442decb064e4dc067afd867fbea7e37143dafae4696dd97b53f1d40b094",
-    "index.d.ts": "27882578ab6e5ce311973d79f849c98062e12b4c9daf9219ba93ee616fff7ecc",
+    "index.d.ts": "56502852cf023e7579c4c5ca36c0e91f761e53a2981f927700b131522d05e707",
     "index.js": "5577998d790f4a64b18458de31a764cac831a06b0dba6699e47585ce6e67c6d6",
     "player.js": "ff03bf86c960787c864441666439de6a54657b12413fe788c6f3b9e190381318",
-    "receive.js": "e8072f47189902e9edf8eeadd7b9f975ed269b6e4d8dc9c4f9325cfeea2a93e4",
+    "receive.js": "785b68b71780475806e10ddb4551ac7d1e368e8ab10f76929ae4e4c821b32ce6",
     "sdp.js": "33bf0e68bf0508d9795dfd45e7d0ace96049c71b4bf7e12c4bc90c73ed9d7607",
-    "session.js": "f650cda414c8301a07a3f9488e13507b82ab81aaa4fa1615b9fa0717050e4d7f",
+    "session.js": "19f9152a2a43be5e737eb1217567508405611d8edf8ff3b48b13e21458e77914",
     "signaling.js": "d59fb85f47f23e88daa4c968c5b6e4b9df2b41438a35614d3fbadb557bc83b98",
-    "transport.js": "8d8415571077e4ce995cdd2dc2c96aa2431c6a250016b446098716d7de86138f"
+    "transport.js": "fc8262415559a40d646ab77a877396220de8f3a04bd06e666cac44e05229145a"
   },
   "platforms": [
     "linux-aarch64",
@@ -42,6 +42,6 @@
     "macos-x86_64",
     "windows-x86_64"
   ],
-  "source_commit": "bcfd977ec16f8d522fce097d1239bd2658923bba",
+  "source_commit": "00e664de6f11df4739fb4a31eec4ad61dd758588",
   "version": "0.3.0"
 }

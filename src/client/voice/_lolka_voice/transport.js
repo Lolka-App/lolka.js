@@ -16,14 +16,31 @@ const debug = debuglog('lolkajs-voice');
 
 const CONNECT_TIMEOUT_MS = 15000;
 const NEGOTIATION_TIMEOUT_MS = 10000;
+// Сколько уже поднятый транспорт может оставаться в `disconnected`, прежде чем он считается потерянным.
+const DISCONNECTED_GRACE_MS = 20000;
 
 class PeerTransport {
-  /** @param {{ core: Object, router: import('./events').EventRouter }} runtime */
-  constructor(runtime, name) {
+  /**
+   * @param {{ core: Object, router: import('./events').EventRouter }} runtime
+   * @param {string} name
+   * @param {Object} [options]
+   * @param {(state: 'failed' | 'closed' | 'disconnected', transport: PeerTransport) => void} [options.onLost]
+   *   транспорт, уже бывший `connected`, пропал: ушёл в `failed`/`closed` не по нашему `close()` или не вернулся из
+   *   `disconnected` за `disconnectedGraceMs`. Вызывается не более одного раза; до первого `connected` не вызывается
+   *   (ошибки старта разбирает `waitConnected`). Выход из `disconnected` ядро не обещает: потерю обычно сообщают
+   *   `failed`/`closed`, grace – страховка
+   * @param {number} [options.disconnectedGraceMs]
+   */
+  constructor(runtime, name, { onLost, disconnectedGraceMs = DISCONNECTED_GRACE_MS } = {}) {
     this.peer = new runtime.core.Peer(name);
     this.closed = false;
     this.state = 'new';
     this._waiters = new Set();
+    this._onLost = onLost;
+    this._graceMs = disconnectedGraceMs;
+    this._graceTimer = null;
+    this._wasConnected = false;
+    this._lost = false;
     this._hold = runtime.router.hold();
     this._unroute = runtime.router.route('state', this.peer.id, ev => this._onState(ev[2]));
     /** Promise, который выполняется, когда нативный Peer закрыт до конца (после `close()`). */
@@ -37,6 +54,38 @@ class PeerTransport {
     }
     this.state = state;
     for (const waiter of [...this._waiters]) waiter(state);
+    this._watchLoss(state);
+  }
+
+  // Потеря поднятого транспорта: failed/closed сразу, disconnected – по истечении grace.
+  _watchLoss(state) {
+    if (state === 'connected') {
+      this._wasConnected = true;
+      this._clearGrace();
+    } else if (!this._wasConnected || this._lost) {
+      return;
+    } else if (state === 'failed' || state === 'closed') {
+      this._notifyLost(state);
+    } else if (state === 'disconnected' && this._graceTimer === null) {
+      this._graceTimer = setTimeout(() => {
+        this._graceTimer = null;
+        if (!this.closed && this.state === 'disconnected') this._notifyLost('disconnected');
+      }, this._graceMs);
+      this._graceTimer.unref?.();
+    }
+  }
+
+  _clearGrace() {
+    clearTimeout(this._graceTimer);
+    this._graceTimer = null;
+  }
+
+  _notifyLost(state) {
+    if (this._lost || this.closed) return;
+    this._lost = true;
+    this._clearGrace();
+    debug('transport %s lost (%s)', this.peer.id, state);
+    this._onLost?.(state, this);
   }
 
   /** Дождаться connected; failed/closed и таймаут – ошибка. */
@@ -60,6 +109,7 @@ class PeerTransport {
   close() {
     if (this.closed) return this.closePromise;
     this.closed = true;
+    this._clearGrace();
     for (const waiter of [...this._waiters]) waiter('closed');
     this._unroute();
     let closing;
@@ -86,9 +136,11 @@ class SendTransport extends PeerTransport {
    * @param {number} options.ssrc
    * @param {string} options.cname
    * @param {Object} [options.parameters] fmtp Opus
+   * @param {(state: string, transport: PeerTransport) => void} [options.onLost] см. PeerTransport
+   * @param {number} [options.disconnectedGraceMs]
    */
-  constructor(runtime, { name, params, opus, ssrc, cname, parameters = OPUS_SEND_PARAMETERS }) {
-    super(runtime, name);
+  constructor(runtime, { name, params, opus, ssrc, cname, parameters = OPUS_SEND_PARAMETERS, onLost, disconnectedGraceMs }) {
+    super(runtime, name, { onLost, disconnectedGraceMs });
     this.params = params;
     this.opus = opus;
     this.parameters = parameters;
@@ -136,8 +188,8 @@ class SendTransport extends PeerTransport {
  * секций растёт, поэтому выше порога RecvSession пересоздаёт транспорт целиком.
  */
 class RecvTransport extends PeerTransport {
-  constructor(runtime, { name, params }) {
-    super(runtime, name);
+  constructor(runtime, { name, params, onLost, disconnectedGraceMs }) {
+    super(runtime, name, { onLost, disconnectedGraceMs });
     this.params = params;
     this.sections = []; // { consumer, closed, released }
     this._version = 1;
@@ -257,4 +309,11 @@ class RecvTransport extends PeerTransport {
   }
 }
 
-module.exports = { PeerTransport, SendTransport, RecvTransport, CONNECT_TIMEOUT_MS, NEGOTIATION_TIMEOUT_MS };
+module.exports = {
+  PeerTransport,
+  SendTransport,
+  RecvTransport,
+  CONNECT_TIMEOUT_MS,
+  NEGOTIATION_TIMEOUT_MS,
+  DISCONNECTED_GRACE_MS,
+};
