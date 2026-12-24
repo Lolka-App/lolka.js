@@ -12,6 +12,8 @@
     "LICENSES/LICENSE-usrsctp.txt": "fa53711b25af4b9a9b8dadfea3cb38166ec4b96760c8d62b284055554537d9ef",
     "LICENSES/THIRD-PARTY.txt": "3bfd82090d32047de8f1017b02cd783cbd76a4f92b295c4bb1da9e897dfbce9e",
     "_loader.js": "afe02e880b0fcfe56d623db426c3c34f7e817fd05dcc3386fac9929a8d8ab92e",
+    "_native/linux-aarch64-musl/core.node": "57020b14c17fed66fac217d252220100541654bfe2e49c8ea78f5d56c8d4a9aa",
+    "_native/linux-aarch64/core.node": "3e2a77ecf33307d855701c9478f70ead75680395a5b4c36efbdf028b5ba9bc6b",
     "_native/linux-x86_64-musl/core.node": "f003035f6dfc600f73836147a689d1c5412f8423dede6382b2aa1aed761df07c",
     "_native/linux-x86_64/core.node": "03e4765b7a719931eba67d617bb462e76bba0c17822455738852bae689e1acab",
     "_native/macos-arm64/core.node": "187f40316b27f1a631473be60c8f3d660282b99a0ef6e0f2c6b344cec079759e",
@@ -32,6 +34,8 @@
     "transport.js": "fc8262415559a40d646ab77a877396220de8f3a04bd06e666cac44e05229145a"
   },
   "platforms": [
+    "linux-aarch64",
+    "linux-aarch64-musl",
     "linux-x86_64",
     "linux-x86_64-musl",
     "macos-arm64",
